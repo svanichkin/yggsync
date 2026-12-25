@@ -1,0 +1,197 @@
+package yggsync
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"maps"
+	"os"
+	"path/filepath"
+	"slices"
+)
+
+// self is what the node keeps of itself and the others, in device.json.
+type self struct {
+	Address string             `json:"address"`
+	Key     []byte             `json:"key,omitempty"` // the seed of the key made here
+	Devices []string           `json:"devices"`
+	Keys    map[string][]known `json:"keys"` // by address
+}
+
+// known is a key a device signs with.
+type known struct {
+	Key []byte `json:"key"`
+	Met bool   `json:"met,omitempty"` // it said so itself, from its own address
+}
+
+const maxKeys = 16 // of one device: it made itself anew so many times
+
+func loadSelf(dir string) (self, error) {
+	s := self{Keys: map[string][]known{}}
+	b, err := os.ReadFile(filepath.Join(dir, "device.json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return s, nil
+	}
+	if err == nil {
+		err = json.Unmarshal(b, &s)
+	}
+	if err != nil {
+		return s, fmt.Errorf("yggsync: device.json: %w", err)
+	}
+	if s.Keys == nil {
+		s.Keys = map[string][]known{}
+	}
+	return s, nil
+}
+
+func (n *Node) saveLocked() error {
+	n.self.Devices = slices.Sorted(maps.Keys(n.devices))
+	b, err := json.MarshalIndent(n.self, "", "\t")
+	if err != nil {
+		return err
+	}
+	return writeFile(filepath.Join(n.cfg.Dir, "device.json"), b)
+}
+
+// Add makes the device at that Yggdrasil address one of ours: from now on
+// it is looked for and answered. It is remembered. Each device is to be told
+// of all the others.
+func (n *Node) Add(address string) error {
+	a, ok := parse(address)
+	if !ok {
+		return fmt.Errorf("yggsync: %q is not a Yggdrasil address", address)
+	}
+	if a == n.address {
+		return errors.New("yggsync: it is this device's own address")
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.devices[a] {
+		return nil
+	}
+	n.devices[a] = true
+	if err := n.saveLocked(); err != nil {
+		delete(n.devices, a)
+		return err
+	}
+	n.seek()
+	return nil
+}
+
+// Remove makes it a stranger again: it gets nothing more, and no history
+// waits for it. What it has, it keeps.
+func (n *Node) Remove(address string) error {
+	a, ok := parse(address)
+	if !ok {
+		return fmt.Errorf("yggsync: %q is not a Yggdrasil address", address)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if !n.devices[a] {
+		return nil
+	}
+	delete(n.devices, a)
+	for s := range n.sessions {
+		if s.peer == a {
+			s.Close()
+		}
+	}
+	return n.saveLocked()
+}
+
+// Devices are the addresses of the others.
+func (n *Node) Devices() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return slices.Sorted(maps.Keys(n.devices))
+}
+
+func (n *Node) ours(address string) bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.devices[address]
+}
+
+// signs reports whether the device signs with key, as far as is known.
+func (n *Node) signs(address string, key []byte) bool {
+	ok, _ := n.knows(address, key)
+	return ok
+}
+
+// met is whether that is known for certain: the address is made of that very
+// key, or the device said so from it.
+func (n *Node) met(address string, key []byte) bool {
+	_, met := n.knows(address, key)
+	return met
+}
+
+func (n *Node) knows(address string, key []byte) (ok, met bool) {
+	if AddressOf(key) == address {
+		return true, true
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, k := range n.self.Keys[address] {
+		if bytes.Equal(k.Key, key) {
+			return true, k.Met
+		}
+	}
+	return false, false
+}
+
+// learn takes the device's key: from itself (met), or from another of ours
+// that has a change signed with it. A device may have had several: made
+// anew, it has a new one, and its changes of before go on being passed
+// round. One that signs with its node's key has no other.
+func (n *Node) learn(address string, key []byte, met bool) error {
+	if len(key) != ed25519.PublicKeySize {
+		return nil
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	was := n.self.Keys[address]
+	i := slices.IndexFunc(was, func(k known) bool { return bytes.Equal(k.Key, key) })
+	if i >= 0 && (was[i].Met || !met) || !met && (len(was) >= maxKeys || AddressOf(key) == address ||
+		slices.ContainsFunc(was, func(k known) bool { return AddressOf(k.Key) == address })) {
+		return nil
+	}
+	ks := slices.Clone(was)
+	if i >= 0 {
+		ks[i].Met = true
+	} else {
+		ks = append(ks, known{key, met})
+	}
+	n.self.Keys[address] = ks
+	return n.saveLocked()
+}
+
+// keysOf are the keys these devices sign with, for one that may not know
+// them.
+func (n *Node) keysOf(addresses map[string]bool) map[string][][]byte {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := map[string][][]byte{}
+	for a := range addresses {
+		for _, k := range n.self.Keys[a] {
+			out[a] = append(out[a], k.Key)
+		}
+	}
+	return out
+}
+
+func (n *Node) learnAll(keys map[string][][]byte) error {
+	for a, ks := range keys {
+		if _, ok := parse(a); !ok {
+			continue
+		}
+		for _, k := range ks {
+			if err := n.learn(a, k, false); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}

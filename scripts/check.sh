@@ -1,0 +1,32 @@
+#!/usr/bin/env bash
+# check.sh: gofmt, go vet, the unit tests (a short simulation with the race
+# detector, the whole one without), the tests over real Yggdrasil nodes and
+# the builds for the other systems, side by side.
+set -u
+cd "$(dirname "$0")/.."
+export PATH=/opt/homebrew/bin:$PATH
+[ -z "$(gofmt -l .)" ] || { echo "gofmt: $(gofmt -l .)"; exit 1; }
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+go test -race -c -o "$out/race" . && go test -c -o "$out/test" . || exit 1
+names=() pids=()
+part() { # name, then the command
+	names+=("$1")
+	"${@:2}" >"$out/$1.log" 2>&1 &
+	pids+=($!)
+}
+part vet go vet ./...
+part race "$out/race" -test.short -test.timeout 5m
+part simulation "$out/test" -test.run '^TestAnyOrder$' -test.timeout 5m
+part unit "$out/test" -test.skip '^TestAnyOrder$' -test.timeout 5m
+part yggdrasil go -C yggtest test -count=1 ./...
+part builds bash -c 'for t in darwin/arm64 linux/amd64 linux/arm windows/amd64 android/arm64 plan9/amd64; do
+	CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build ./... || { echo "$t"; exit 1; }; done
+	sdk=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null) || exit 0 # no Xcode here
+	CC="$(xcrun --sdk iphoneos -f clang) -arch arm64 -isysroot $sdk" CGO_ENABLED=1 GOOS=ios GOARCH=arm64 go build . || { echo ios; exit 1; }'
+failed=0
+for i in "${!pids[@]}"; do
+	wait "${pids[$i]}" || { echo "✗ ${names[$i]}:"; grep -vE '^\s+/|^\s+--- PASS' "$out/${names[$i]}.log" | head -40; failed=1; }
+done
+[ $failed -eq 0 ] && echo "ok: fmt, vet, tests, race, yggdrasil; darwin, ios, linux, windows, android, plan9"
+exit $failed

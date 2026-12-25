@@ -1,0 +1,497 @@
+// Package yggsync keeps collections of items the same on several devices,
+// each of which may be off the network at any time and change anything
+// meanwhile. There is no server and no main device: any two that meet bring
+// each other up to date, with what they took from others too.
+//
+// What an item is, a Source tells: a file in a folder, a token, a card. The
+// core knows its key, its bytes and its version (Version), and settles what
+// was changed on two devices apart (Options). The devices talk over
+// Yggdrasil: through the app's own node (Network), or the one installed on
+// the computer.
+//
+//	n, err := yggsync.Open(yggsync.Config{Dir: dir})
+//	err = n.Share("notes", source, yggsync.Options{})
+//	err = n.Add("201:…")           // another device
+//	err = n.Scan(ctx, "notes")     // what was changed here
+//	err = n.Sync(ctx)              // once; or n.Serve(ctx), for good
+package yggsync
+
+import (
+	"cmp"
+	"context"
+	"crypto/ed25519"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io/fs"
+	"net"
+	"os"
+	"path/filepath"
+	"slices"
+	"sync"
+	"time"
+)
+
+// Config is what a Node is opened with.
+type Config struct {
+	// Dir is the node's own folder: indexes, downloads not finished. Not
+	// inside a folder that is synced.
+	Dir string
+	// Network is the app's Yggdrasil node. nil: the Yggdrasil installed on
+	// the computer.
+	Network Network
+	// Port is the port of every device (0: Port).
+	Port int
+	// Address is this device's Yggdrasil address, its name to the others.
+	// "": as Network, or the computer's Yggdrasil, has it.
+	Address string
+	// Key signs what is changed here. nil: one made at the first opening and
+	// kept in Dir; the others learn it as they meet this device. With the
+	// Yggdrasil node's own (ygg.Node.Config.PrivateKey) there is nothing to
+	// learn: the address is made of it. The choice is for good.
+	Key ed25519.PrivateKey
+	// Keep is how long the history is kept at the least (0: 30 days); what
+	// one of the devices has not got yet is kept longer. See Trim.
+	Keep time.Duration
+	// OnChange tells of an item another device's change was put into.
+	OnChange func(collection, key string)
+	// OnError tells of an item that could not be taken or read (key "": of
+	// the whole collection). It is tried again, unless err is ErrRefused.
+	OnError func(collection, key string, err error)
+}
+
+// Conflict is what becomes of an item changed on two devices apart.
+type Conflict int
+
+const (
+	// KeepBoth: the later change stays, the other is put beside it as
+	// "name.conflict-<when>-<which>.ext".
+	KeepBoth Conflict = iota
+	// Newest: the later change stays, the other is gone. For what must not
+	// lie about in copies: tokens, settings.
+	Newest
+)
+
+// Options are a collection's.
+type Options struct {
+	Conflict Conflict
+	// Merge makes one content of two, if set; on an error Conflict decides.
+	// base is the last content both came from, nil when it is not known.
+	// Of two devices that meet, one merges (the lower address) and the other
+	// takes the result, so all of them must have a Merge or none. Items over
+	// 16 MiB are not merged. Contents to merge from are kept in Config.Dir.
+	Merge func(key string, base, earlier, later []byte) ([]byte, error)
+}
+
+// Node is this device: its collections and its sessions with the others.
+type Node struct {
+	cfg     Config
+	network Network
+	key     ed25519.PrivateKey
+	address string
+	now     func() time.Time
+	journal *journal
+
+	mu       sync.Mutex
+	cols     map[string]*collection
+	sessions map[*Session]bool
+	devices  map[string]bool
+	self     self
+	wake     chan struct{} // the devices changed: Serve looks again
+}
+
+type collection struct {
+	name string
+	dir  string // its name in files
+	src  Source
+	opts Options
+
+	mu    sync.Mutex // the index, and any change of the source by the core
+	idx   *index
+	keys  map[string]*keyLock
+	keyMu sync.Mutex
+
+	reminded bool // remindedLocked has told
+}
+
+type keyLock struct {
+	mu   sync.Mutex
+	uses int
+}
+
+// lockKey is held while a peer's record of key is dealt with: two sessions
+// do not fetch one item twice.
+func (c *collection) lockKey(key string) (unlock func()) {
+	c.keyMu.Lock()
+	l := c.keys[key]
+	if l == nil {
+		l = &keyLock{}
+		c.keys[key] = l
+	}
+	l.uses++
+	c.keyMu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		c.keyMu.Lock()
+		if l.uses--; l.uses == 0 {
+			delete(c.keys, key)
+		}
+		c.keyMu.Unlock()
+	}
+}
+
+const partLife = 7 * 24 * time.Hour // of a download nobody went on with
+
+// Open is the node kept in cfg.Dir (made if need be). One Node at a time
+// may have it open.
+func Open(cfg Config) (*Node, error) {
+	if cfg.Key != nil && len(cfg.Key) != ed25519.PrivateKeySize {
+		return nil, errors.New("yggsync: the key is not an Ed25519 private key")
+	}
+	if cfg.Port == 0 {
+		cfg.Port = Port
+	}
+	if cfg.Keep == 0 {
+		cfg.Keep = 30 * 24 * time.Hour
+	}
+	for _, d := range []string{"index", "tmp", "base"} {
+		if err := os.MkdirAll(filepath.Join(cfg.Dir, d), 0o700); err != nil {
+			return nil, err
+		}
+	}
+	me, err := loadSelf(cfg.Dir)
+	if err != nil {
+		return nil, err
+	}
+	n := &Node{
+		cfg: cfg, network: cfg.Network, key: cfg.Key, self: me, now: time.Now, cols: map[string]*collection{}, sessions: map[*Session]bool{},
+		devices: map[string]bool{}, wake: make(chan struct{}, 1),
+	}
+	for _, d := range me.Devices {
+		n.devices[d] = true
+	}
+	if n.network == nil {
+		n.network = system{net.InterfaceAddrs}
+	}
+	if n.address, err = n.findAddress(); err != nil {
+		return nil, err
+	}
+	delete(n.devices, n.address)
+	if n.key == nil {
+		if len(me.Key) != ed25519.SeedSize {
+			_, k, err := ed25519.GenerateKey(nil)
+			if err != nil {
+				return nil, err
+			}
+			n.self.Key = k.Seed()
+		}
+		n.key = ed25519.NewKeyFromSeed(n.self.Key)
+	}
+	n.self.Address = n.address
+	if AddressOf(n.public()) != n.address { // told of with what it signed
+		if err := n.learn(n.address, n.public(), true); err != nil {
+			return nil, err
+		}
+	}
+	if err := n.saveLocked(); err != nil {
+		return nil, err
+	}
+	var damage error
+	n.journal, damage, err = openJournal(filepath.Join(cfg.Dir, "journal.jsonl"), n.key)
+	if err != nil {
+		return nil, err
+	}
+	if damage != nil && cfg.OnError != nil {
+		cfg.OnError("", "", damage)
+	}
+	parts, _ := os.ReadDir(filepath.Join(cfg.Dir, "tmp"))
+	for _, p := range parts {
+		if i, err := p.Info(); err == nil && time.Since(i.ModTime()) > partLife {
+			_ = os.Remove(filepath.Join(cfg.Dir, "tmp", p.Name()))
+		}
+	}
+	return n, nil
+}
+
+// findAddress is this device's address: what the app says, what the network
+// says, and while there is none of it, what it was the last time.
+func (n *Node) findAddress() (string, error) {
+	if n.cfg.Address != "" {
+		a, ok := parse(n.cfg.Address)
+		if !ok {
+			return "", fmt.Errorf("yggsync: %q is not a Yggdrasil address", n.cfg.Address)
+		}
+		return a, nil
+	}
+	var a string
+	var err error
+	if s, ok := n.network.(system); ok {
+		a, err = s.address()
+	} else {
+		a, err = addressOn(n.network, n.cfg.Port)
+	}
+	if err != nil && n.self.Address != "" {
+		return n.self.Address, nil
+	}
+	return a, err
+}
+
+func (n *Node) public() ed25519.PublicKey { return n.key.Public().(ed25519.PublicKey) }
+
+// Address is this device's Yggdrasil address: what the others Add.
+func (n *Node) Address() string { return n.address }
+
+// Close ends the sessions and closes the indexes.
+func (n *Node) Close() error {
+	n.mu.Lock()
+	var ss []*Session
+	for s := range n.sessions {
+		ss = append(ss, s)
+	}
+	cols := n.cols
+	n.cols = map[string]*collection{}
+	n.mu.Unlock()
+	for _, s := range ss {
+		s.Close()
+		<-s.done
+	}
+	var err error
+	for _, c := range cols {
+		c.mu.Lock()
+		err = errors.Join(err, c.idx.close())
+		c.mu.Unlock()
+	}
+	return errors.Join(err, n.journal.close())
+}
+
+// Share adds a collection: the devices that share one of that name keep it
+// the same. Scan it to have what is there already seen.
+func (n *Node) Share(name string, src Source, opts Options) error {
+	if name == "" {
+		return errors.New("yggsync: a collection with no name")
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.cols[name] != nil {
+		return fmt.Errorf("yggsync: %q is shared already", name)
+	}
+	dir := short(name)
+	idx, err := openIndex(filepath.Join(n.cfg.Dir, "index", dir+".jsonl"), n.address)
+	if err != nil {
+		return err
+	}
+	if idx.fresh { // the journal's entries are of the numbers before
+		idx.seq = max(idx.seq, n.journal.seqs[name])
+		if err := idx.rewrite(); err != nil {
+			return err
+		}
+	}
+	c := &collection{name: name, dir: dir, src: src, opts: opts, idx: idx, keys: map[string]*keyLock{}}
+	n.cols[name] = c
+	if own := idx.seen[n.address]; own.Entry > 0 {
+		if err := n.journal.has(own.Entry, own.Hash); err != nil {
+			c.reminded = true
+			n.failed(c, "", err)
+		}
+	}
+	return nil
+}
+
+// short is a name fit for a file of any system.
+func short(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:12])
+}
+
+func (n *Node) collection(name string) *collection {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.cols[name]
+}
+
+func (n *Node) names() []string {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	var out []string
+	for name := range n.cols {
+		out = append(out, name)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (n *Node) failed(c *collection, key string, err error) {
+	if n.cfg.OnError != nil {
+		n.cfg.OnError(c.name, key, err)
+	}
+}
+
+// Scan looks through the collection for what was changed in it, and tells
+// the devices in touch.
+func (n *Node) Scan(ctx context.Context, name string) error {
+	c := n.collection(name)
+	if c == nil {
+		return fmt.Errorf("yggsync: %q is not shared", name)
+	}
+	items, err := c.src.List(ctx)
+	if err != nil {
+		n.failed(c, "", err)
+		return err
+	}
+	there := make(map[string]string, len(items))
+	for _, it := range items {
+		there[it.Key] = it.Stamp
+	}
+	var look []string // listed or known, and not as known
+	c.mu.Lock()
+	for k, s := range there {
+		if e := c.idx.entries[k]; e == nil || e.Deleted || e.Stamp != s {
+			look = append(look, k)
+		}
+	}
+	for k, e := range c.idx.entries {
+		if _, ok := there[k]; !ok && !e.Deleted {
+			look = append(look, k)
+		}
+	}
+	c.mu.Unlock()
+	slices.Sort(look)
+	return n.look(ctx, c, look)
+}
+
+// Changed looks at these items alone: a watcher told of them.
+func (n *Node) Changed(ctx context.Context, name string, keys ...string) error {
+	c := n.collection(name)
+	if c == nil {
+		return fmt.Errorf("yggsync: %q is not shared", name)
+	}
+	return n.look(ctx, c, keys)
+}
+
+func (n *Node) look(ctx context.Context, c *collection, keys []string) error {
+	var errs []error
+	c.mu.Lock()
+	before := c.idx.seq
+	for _, k := range keys {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
+		if err := n.lookLocked(c, k); err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", k, err))
+			n.failed(c, k, err)
+		}
+		c.mu.Unlock() // the others' turn: a big item takes long
+		c.mu.Lock()
+	}
+	errs = append(errs, n.journal.flush(), c.idx.flush())
+	news := c.idx.seq != before
+	c.mu.Unlock()
+	if news {
+		n.tell(c)
+	}
+	return errors.Join(errs...)
+}
+
+// lookLocked brings the index up to what the source has of key. An item
+// being written just now stays as it was: its writer's end is a change too.
+func (n *Node) lookLocked(c *collection, key string) error {
+	e := c.idx.entries[key]
+	it, err := c.src.Stat(key)
+	if errors.Is(err, fs.ErrNotExist) {
+		if e == nil || e.Deleted {
+			return nil
+		}
+		return n.setLocked(c, entry{Own: true, Record: Record{
+			Key: key, Version: e.Version.bump(n.address, n.now()), Deleted: true, Modified: n.now().UnixMilli(),
+		}}, nil)
+	}
+	if err != nil {
+		return err
+	}
+	if e != nil && !e.Deleted && e.Stamp == it.Stamp {
+		return nil
+	}
+	if err := checkItem(it); err != nil {
+		return err
+	}
+	f, err := c.src.Open(key)
+	if err != nil {
+		return ignore(err, fs.ErrNotExist)
+	}
+	defer f.Close()
+	blocks, err := hashBlocks(sectionOf(f, it.Size), it.Size)
+	if again, err2 := c.src.Stat(key); err2 != nil || again.Stamp != it.Stamp {
+		return nil // changed under our eyes
+	}
+	if err != nil {
+		return err
+	}
+	r := Record{Key: key, Size: it.Size, Meta: it.Meta, Modified: it.Modified, Blocks: blocks}
+	if e != nil && e.id() == r.id() { // only touched
+		same := *e
+		same.Stamp = it.Stamp
+		c.idx.set(same, false)
+		return nil
+	}
+	if e != nil {
+		r.Version = e.Version
+	}
+	r.Version = r.Version.bump(n.address, n.now())
+	return n.setLocked(c, entry{Record: r, Stamp: it.Stamp, Own: true}, f)
+}
+
+// setLocked makes e its key's entry, keeping what a merge may need. from is
+// e's bytes (nil: none are kept).
+func (n *Node) setLocked(c *collection, e entry, from Content) error {
+	if c.opts.Merge != nil {
+		n.keepPast(c, &e, from)
+	}
+	ev := Event{At: n.now().UnixMilli(), What: EventChanged, Peer: e.from, Seq: c.idx.seq + 1}
+	if e.from != "" {
+		ev.What = EventTaken
+	}
+	if e.Sig == nil {
+		if e.from != "" {
+			ev.What = EventSettled
+		}
+		e.By, e.Signer = n.address, n.public()
+		e.Sig = ed25519.Sign(n.key, e.change(c.name).message())
+	}
+	ev.Told = !n.met(e.By, e.Signer)
+	ev.Change, e.Marked = *e.change(c.name), ev.At
+	// The item is as it is by now: a journal that cannot be written is told
+	// of, and the sync goes on.
+	if err := n.journal.add(ev); err != nil {
+		n.failed(c, e.Key, fmt.Errorf("the journal: %w", err))
+	}
+	c.idx.set(e, true)
+	return nil
+}
+
+func ignore(err, what error) error {
+	if errors.Is(err, what) {
+		return nil
+	}
+	return err
+}
+
+// Items is what the collection holds, as last seen, by key.
+func (n *Node) Items(name string) []Item {
+	c := n.collection(name)
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var out []Item
+	for _, e := range c.idx.entries {
+		if !e.Deleted {
+			out = append(out, Item{Key: e.Key, Size: e.Size, Meta: e.Meta, Modified: e.Modified, Stamp: e.Stamp})
+		}
+	}
+	slices.SortFunc(out, func(a, b Item) int { return cmp.Compare(a.Key, b.Key) })
+	return out
+}
