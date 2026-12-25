@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"math/rand/v2"
 	"slices"
@@ -93,13 +94,18 @@ func pause(ctx context.Context, d time.Duration) error {
 // probe looks whether an item is whole. While that cannot be told, one known as
 // damaged stays so.
 func (n *Node) probe(c *collection, key string) {
+	_, done, err := c.uses.enter(context.Background())
+	if err != nil {
+		return
+	}
+	defer done()
 	c.mu.Lock()
 	e := c.idx.entries[key]
 	c.unlock()
 	if e == nil || e.Deleted || e.Ignored {
 		return
 	}
-	err := n.sound(c, e)
+	err = n.sound(c, e)
 	bad := errors.Is(err, ErrDamaged)
 	switch {
 	case err == nil, bad:
@@ -157,11 +163,21 @@ func (s *Session) mend(ctx context.Context, c *collection) error {
 	return errors.Join(errs...)
 }
 
-func (s *Session) mendOne(ctx context.Context, c *collection, key string) error {
+func (s *Session) mendOne(ctx context.Context, c *collection, key string) (err error) {
+	ctx, done, err := c.uses.enter(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
+	defer func() {
+		if err != nil && c.uses.ended() { // the connection went with it: nothing is wrong
+			err = errClosed
+		}
+	}()
 	defer c.lockKey(key)()
 	n := s.node
 	c.mu.Lock()
-	err := n.lookNowLocked(c, key) // changed by the user since: it is whole
+	err = n.lookNowLocked(c, key) // changed by the user since: it is whole
 	e := c.idx.entries[key]
 	still := c.idx.lacks[key] == lackDamaged
 	c.unlock()
@@ -227,7 +243,11 @@ func (n *Node) sound(c *collection, e *entry) error {
 		if b, err = hashBlocks(sectionOf(f, e.Size), e.Size); err == nil && bytes.Equal(b, e.Blocks) {
 			return nil
 		}
-		err = errors.Join(ErrDamaged, err)
+		// Shorter than it was, or of other bytes. One that cannot be read may be
+		// whole.
+		if err == nil || errors.Is(err, io.EOF) {
+			err = errors.Join(ErrDamaged, err)
+		}
 	}
 	if err := same(); err != nil { // changed as it was read, or gone
 		return err

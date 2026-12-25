@@ -49,7 +49,17 @@ func loadSelf(dir string) (self, error) {
 	return s, nil
 }
 
+// ErrClosed: the Node was closed (Close). Its folder may be another's by now.
+var ErrClosed = errors.New("yggsync: the node is closed")
+
 func (n *Node) saveLocked() error {
+	if n.closed {
+		return ErrClosed
+	}
+	return n.writeLocked()
+}
+
+func (n *Node) writeLocked() error {
 	n.self.Devices = slices.Sorted(maps.Keys(n.devices))
 	b, err := json.MarshalIndent(n.self, "", "\t")
 	if err != nil {
@@ -84,6 +94,9 @@ func (n *Node) Add(address string) error {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.closed {
+		return ErrClosed
+	}
 	if n.devices[a] {
 		return n.savedLocked()
 	}
@@ -109,6 +122,9 @@ func (n *Node) Remove(address string) error {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.closed {
+		return ErrClosed
+	}
 	if !n.devices[a] {
 		return n.savedLocked()
 	}
@@ -171,6 +187,9 @@ func (n *Node) learn(address string, key []byte, met bool) error {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	if n.closed {
+		return ErrClosed
+	}
 	was := n.self.Keys[address]
 	i := slices.IndexFunc(was, func(k known) bool { return bytes.Equal(k.Key, key) })
 	if i >= 0 && (was[i].Met || !met) || !met && (len(was) >= maxKeys || AddressOf(key) == address ||

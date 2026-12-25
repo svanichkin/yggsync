@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"unicode/utf8"
 )
 
 const (
@@ -92,8 +93,10 @@ func (r *Record) check(n *Node, collection string) error {
 	return r.change(collection).check(n)
 }
 
+// checkItem: what is not UTF-8 would be another one in the journal, that is
+// JSON, and its signature would not match.
 func checkItem(it Item) error {
-	if it.Key == "" || len(it.Key) > maxKey || len(it.Meta) > maxMeta || it.Size < 0 || it.Size > maxSize {
+	if it.Key == "" || len(it.Key) > maxKey || len(it.Meta) > maxMeta || !utf8.ValidString(it.Key) || !utf8.ValidString(it.Meta) || it.Size < 0 || it.Size > maxSize {
 		return ErrRefused
 	}
 	return nil

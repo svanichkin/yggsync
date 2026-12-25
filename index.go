@@ -60,6 +60,8 @@ type line struct {
 	Entry  *entry  `json:"entry,omitempty"`
 	Drop   string  `json:"drop,omitempty"` // the key of an entry there is no more
 	Lack   *lack   `json:"lack,omitempty"`
+	Unread string  `json:"unread,omitempty"` // a key of index.unread
+	Read   string  `json:"read,omitempty"`   // one no more in it
 }
 
 // lack is of an item the others have and this device does not keep.
@@ -102,6 +104,7 @@ type index struct {
 	order   []place // by seq; one whose entry has another seq is out of date
 	cursors map[string]cursor
 	seen    map[string]Seen // by device, this one too
+	unread  map[string]bool // what the first look could not read: how old it is, is not known either
 	fresh   bool            // the epoch began with this opening
 	lacks   map[string]string
 	first   map[string]string // the hash of an item's first block: the last such item's key
@@ -117,13 +120,10 @@ type index struct {
 	said   uint64 // when this device made a statement the index has no more
 }
 
-func openIndex(path, self string) (*index, error) {
-	x := &index{path: path, self: self, entries: map[string]*entry{}, cursors: map[string]cursor{}, seen: map[string]Seen{}, lacks: map[string]string{}, first: map[string]string{}}
-	data, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
-	}
-	whole := true
+// parseIndex is the index in a file's data; not whole: up to where it is.
+func parseIndex(data []byte, path, self string) (x *index, whole bool) {
+	x = &index{unread: map[string]bool{}, path: path, self: self, entries: map[string]*entry{}, cursors: map[string]cursor{}, seen: map[string]Seen{}, lacks: map[string]string{}, first: map[string]string{}}
+	whole = true
 	for r := bufio.NewReader(bytes.NewReader(data)); ; {
 		b, err := r.ReadBytes('\n')
 		if err == io.EOF && len(b) == 0 {
@@ -149,6 +149,10 @@ func openIndex(path, self string) (*index, error) {
 			x.cursors[l.Peer] = *l.Cursor
 		case l.Seen != nil:
 			x.seen[l.Peer] = *l.Seen
+		case l.Unread != "":
+			x.unread[l.Unread] = true
+		case l.Read != "":
+			delete(x.unread, l.Read)
 		case l.Looked:
 			x.looked = true
 		case l.Shown != 0:
@@ -160,6 +164,15 @@ func openIndex(path, self string) (*index, error) {
 			x.seq = max(x.seq, l.Seq)
 		}
 	}
+	return x, whole && x.epoch != ""
+}
+
+func openIndex(path, self string) (*index, error) {
+	data, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	x, whole := parseIndex(data, path, self)
 	for k, e := range x.entries {
 		x.order = append(x.order, place{e.Seq, k})
 		if len(e.Blocks) > 0 {
@@ -167,7 +180,7 @@ func openIndex(path, self string) (*index, error) {
 		}
 	}
 	slices.SortFunc(x.order, func(a, b place) int { return cmp.Compare(a.seq, b.seq) })
-	if !whole || x.epoch == "" {
+	if !whole {
 		x.fresh = true
 		x.begin()
 		// What was lost is to be read from the others again; and what this
@@ -175,6 +188,7 @@ func openIndex(path, self string) (*index, error) {
 		clear(x.cursors)
 		clear(x.seen)
 		clear(x.lacks)
+		clear(x.unread) // the first look is to come
 		return x, x.rewrite()
 	}
 	x.f, err = os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
@@ -232,6 +246,9 @@ func (x *index) rewrite() error {
 	}
 	for _, k := range slices.Sorted(maps.Keys(x.lacks)) {
 		put(line{Lack: &lack{k, x.lacks[k]}})
+	}
+	for _, k := range slices.Sorted(maps.Keys(x.unread)) {
+		put(line{Unread: k})
 	}
 	x.order = slices.DeleteFunc(x.order, func(p place) bool { return !x.current(p) })
 	for _, p := range x.order {
@@ -337,6 +354,7 @@ func (x *index) set(e entry, told bool) {
 	}
 	x.entries[e.Key] = &e
 	x.add(line{Entry: &e})
+	x.read(e.Key)
 	if !e.Ignored {
 		x.lack(e.Key, "")
 	}
@@ -357,6 +375,21 @@ func (x *index) lack(key, why string) {
 		delete(x.lacks, key)
 	}
 	x.add(line{Lack: &lack{key, why}})
+}
+
+// notRead notes that the first look into the source could not read an item.
+func (x *index) notRead(key string) {
+	if !x.unread[key] {
+		x.unread[key] = true
+		x.add(line{Unread: key})
+	}
+}
+
+func (x *index) read(key string) {
+	if x.unread[key] {
+		delete(x.unread, key)
+		x.add(line{Read: key})
+	}
 }
 
 // readAnew has all the others' indexes read from their start.

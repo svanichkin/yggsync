@@ -140,8 +140,12 @@ func (n *Node) dial(ctx context.Context, device string) (*Session, error) {
 
 // Serve keeps in touch with the devices until ctx ends: it answers them,
 // looks for those not in touch, and brings the collections up to date at
-// every change. Of changes here Scan or Changed tells it.
+// every change. Of changes here Scan or Changed tells it. After
+// Close it ends with ErrClosed.
 func (n *Node) Serve(ctx context.Context) error {
+	if n.ctx.Err() != nil {
+		return ErrClosed
+	}
 	ln, err := n.network.ListenTCP(n.cfg.Port)
 	if err != nil {
 		return err
@@ -150,6 +154,7 @@ func (n *Node) Serve(ctx context.Context) error {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	defer cancel()
+	defer context.AfterFunc(n.ctx, cancel)()
 	defer context.AfterFunc(ctx, func() { ln.Close() })()
 
 	wg.Go(func() {
@@ -195,6 +200,9 @@ func (n *Node) Serve(ctx context.Context) error {
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
+			if n.ctx.Err() != nil {
+				return ErrClosed
+			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
@@ -262,6 +270,9 @@ func sleep(ctx context.Context, d time.Duration, wake <-chan struct{}) bool {
 // to date with one another, once. The others must Serve. The errors are by
 // device; nil: with all of them it is done.
 func (n *Node) Sync(ctx context.Context) error {
+	if n.ctx.Err() != nil {
+		return ErrClosed
+	}
 	devices := n.Devices()
 	errs := make([]error, len(devices))
 	var wg sync.WaitGroup

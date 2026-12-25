@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/svanichkin/yggsync/internal/disk"
 )
@@ -199,7 +200,17 @@ func (n *Node) flushDue(c *collection) error {
 
 // take deals with a record of the peer's: what is there is looked at first,
 // and once more after its bytes have come.
-func (s *Session) take(ctx context.Context, c *collection, r *Record) error {
+func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error) {
+	ctx, done, err := c.uses.enter(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
+	defer func() {
+		if err != nil && c.uses.ended() { // the connection went with it: nothing is wrong
+			err = errClosed
+		}
+	}()
 	if err := r.check(s.node, c.name); err != nil {
 		return err
 	}
@@ -442,7 +453,7 @@ func (n *Node) copyLocked(c *collection, l *entry, r *Record, got Staged, mine b
 		lost = r
 	}
 	for _, k := range []string{key, beside(key, "-"+lost.id()[:8])} {
-		if key = k; len(key) > maxKey {
+		if key = k; len(key) > maxKey || !utf8.ValidString(key) {
 			return ErrRefused
 		}
 		if err := n.lookNowLocked(c, key); err != nil {

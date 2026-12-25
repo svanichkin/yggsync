@@ -102,7 +102,7 @@ type Session struct {
 
 // Connect begins a session over conn with the device at the address peer, for
 // an app with connections of its own: it has made sure that it is that
-// device. One that is not ours (Add) is closed at once. It answers the peer
+// device. One that is not ours (Add) is closed at once, as any is after Close. It answers the peer
 // from now on; Run, or Pull, takes what the peer has. Of more than eight with
 // one device the oldest is closed.
 func (n *Node) Connect(ctx context.Context, conn net.Conn, peer string) *Session {
@@ -152,7 +152,7 @@ func (n *Node) admitLocked(s *Session) {
 		n.budgets[s.peer] = b
 	}
 	s.rpc.budget = b
-	if !n.devices[s.peer] || len(all) >= 2*maxSessions {
+	if n.closed || !n.devices[s.peer] || len(all) >= 2*maxSessions {
 		s.Close()
 		return
 	}
@@ -339,6 +339,11 @@ func (c *collection) piece(a getAsk) ([]byte, error) {
 	if a.Size <= 0 || a.Size > pieceSize || a.From < 0 || a.From > e.Size-a.Size {
 		return nil, &rpcError{codeFailed, "out of the item"}
 	}
+	_, done, err := c.uses.enter(context.Background())
+	if err != nil {
+		return nil, errGone
+	}
+	defer done()
 	it, err := c.src.Stat(a.Key)
 	var f Content
 	if err == nil {

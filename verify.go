@@ -17,7 +17,7 @@ var ErrDamaged = errors.New("yggsync: the item is damaged")
 // was changed and not scanned yet is passed over. nil: all was read, and is as it
 // should be; else the errors joined, errors.Is(err, ErrDamaged) of an item
 // damaged. One that could not be read is an error too, with its collection and
-// key; a collection whose source is away is one error (ErrAway).
+// key; a collection whose source is away (ErrAway), or that is shared no more, is one error.
 func (n *Node) Verify(ctx context.Context) error {
 	var errs []error
 	for _, err := range n.History() {
@@ -42,7 +42,7 @@ func (n *Node) Verify(ctx context.Context) error {
 				return errors.Join(append(errs, ctx.Err())...)
 			}
 			err := n.verify(c, e)
-			if errors.Is(err, ErrAway) {
+			if errors.Is(err, ErrAway) || errors.Is(err, errClosed) {
 				errs = append(errs, fmt.Errorf("%s: %w", name, err))
 				break
 			}
@@ -61,5 +61,10 @@ func (n *Node) verify(c *collection, e *entry) error {
 	if e.Deleted || e.Ignored {
 		return nil
 	}
+	_, done, err := c.uses.enter(context.Background())
+	if err != nil {
+		return err
+	}
+	defer done()
 	return ignore(n.sound(c, e), ErrChanged)
 }

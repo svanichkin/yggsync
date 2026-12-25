@@ -220,3 +220,30 @@ func TestFolderNoLock(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// A folder given up leaves its files; shared again, it is joined with what the
+// others have.
+func TestForget(t *testing.T) {
+	a, b := two(t, Options{})
+	a.write("f", "1")
+	meet(t, a, b)
+	if Forget(a.n, "docs") == nil {
+		t.Fatal("given up while it is shared")
+	}
+	must(t, a.Close())
+	for range 2 {
+		must(t, Forget(a.n, "docs"))
+	}
+	left, _ := filepath.Glob(filepath.Join(a.n.Dir(), "index", "*"))
+	known, _ := filepath.Glob(filepath.Join(a.n.Dir(), "folder", "*"))
+	if len(left)+len(known) != 0 || a.read("f") != "1" {
+		t.Fatal(left, known)
+	}
+	b.write("g", "2")
+	b.scan()
+	f, err := Share(a.n, "docs", a.dir, Options{})
+	must(t, err)
+	a.Folder = f
+	meet(t, a, b)
+	same(t, map[string]string{"f": "1", "g": "2"}, a, b)
+}

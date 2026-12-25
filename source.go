@@ -7,6 +7,8 @@ import (
 )
 
 // Item is one thing a source holds: a file, a token, a card.
+//
+// Key and Meta are UTF-8: one that is not is ErrRefused.
 type Item struct {
 	Key  string
 	Size int64
@@ -20,7 +22,7 @@ type Item struct {
 	// it is when the core came upon the change.
 	Modified int64
 	// Stamp is another one whenever the item may have changed (for a file:
-	// its time, size and inode). It stays on this device and is never "".
+	// its time, size and inode). It stays on this device, is UTF-8 and never "".
 	Stamp string
 }
 

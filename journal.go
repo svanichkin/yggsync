@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"iter"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -198,6 +199,12 @@ func (j *journal) seq(collection string) uint64 {
 	return j.seqs[collection]
 }
 
+func (j *journal) collections() []string {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return slices.Sorted(maps.Keys(j.seqs))
+}
+
 func (j *journal) flush() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -286,7 +293,9 @@ func (n *Node) History() iter.Seq2[Event, error] {
 // Trim forgets the history older than Config.Keep that every one of the
 // devices (Add) has: the journal's entries, and the marks of
 // items deleted. The device longest away (Status) holds it all until it
-// comes, to this device or another, or is taken out. Serve trims by itself.
+// comes, to this device or another, or is taken out. So it is with a collection
+// that is not shared now, as when it was the last time, until it is given up
+// (Forget). Serve trims by itself.
 func (n *Node) Trim() error {
 	devices := n.Devices()
 	n.mu.Lock()
@@ -296,19 +305,76 @@ func (n *Node) Trim() error {
 	}
 	n.mu.Unlock()
 	before := n.now().Add(-n.cfg.Keep).UnixMilli()
-	have := map[string]uint64{} // by collection: what all the devices have
+	have, err := n.haveApart(cols, devices) // by collection: what all the devices have
+	if err != nil {
+		return err
+	}
 	var errs []error
 	for name, c := range cols {
 		c.mu.Lock()
-		have[name] = c.idx.had(devices...)
-		errs = append(errs, n.forgetLocked(c, have[name], before))
+		if have[name] = c.idx.had(devices...); c.closed {
+			have[name] = 0 // the next time
+		} else {
+			errs = append(errs, n.forgetLocked(c, have[name], before))
+		}
 		c.unlock()
 	}
 	errs = append(errs, n.journal.trim(func(e *Event) bool {
-		h, shared := have[e.Change.Collection]
-		return e.At < before && (!shared || e.Seq <= h)
+		h, known := have[e.Change.Collection]
+		return e.At < before && (!known || e.Seq <= h)
 	}))
 	return errors.Join(errs...)
+}
+
+// haveApart is what all the devices have of the collections that are in the
+// journal and are not shared now, by their indexes. One with none was given up.
+func (n *Node) haveApart(shared map[string]*collection, devices []string) (map[string]uint64, error) {
+	have := map[string]uint64{}
+	for _, name := range n.journal.collections() {
+		if shared[name] != nil {
+			continue
+		}
+		path := n.indexPath(name)
+		data, err := os.ReadFile(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		have[name] = 0
+		if x, whole := parseIndex(data, path, n.address); whole {
+			have[name] = x.had(devices...)
+		}
+	}
+	return have, nil
+}
+
+// Forget gives up a collection that is not to be shared here again: what is
+// known of it is deleted, and its history is kept for its days alone, for
+// nobody. The source is not touched. Shared again all the same, it is as one
+// shared for the first time. It is to be Unshared before.
+func (n *Node) Forget(name string) error {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed {
+		return ErrClosed
+	}
+	if n.cols[name] != nil {
+		return fmt.Errorf("yggsync: %q is shared", name)
+	}
+	var errs []error
+	for _, in := range []string{"base", "tmp"} {
+		of, _ := filepath.Glob(filepath.Join(n.cfg.Dir, in, short(name)+"-*"))
+		for _, p := range of {
+			errs = append(errs, os.Remove(p))
+		}
+	}
+	return errors.Join(append(errs, ignore(os.Remove(n.indexPath(name)), fs.ErrNotExist))...)
+}
+
+func (n *Node) indexPath(name string) string {
+	return filepath.Join(n.cfg.Dir, "index", short(name)+".jsonl")
 }
 
 // forgetLocked drops the marks of what was deleted before, up to seq.

@@ -128,15 +128,17 @@ err = n.Sync(ctx)              // once, with all that can be reached now
 err = n.Serve(ctx)             // or for good: answers, redials, tells of changes
 ```
 
-`OnChange` and `OnError` may ask the node anything. Call `Close`, `Pull` and
-`Sync` from them in a goroutine only: those wait for them to return. `Dir` must
-be neither inside a shared folder nor around one (`folder.ErrOverlap`): the
-device's key is in it.
+`OnChange` and `OnError` may ask the node anything. Call `Close`, `Unshare`,
+`Pull` and `Sync` from them in a goroutine only: those wait for them to return.
+`Dir` must be neither inside a shared folder nor around one
+(`folder.ErrOverlap`): the device's key is in it.
 
 | | |
 | --- | --- |
 | `Add`, `Remove`, `Devices` | the other devices, by Yggdrasil address; remembered |
 | `Share` | a collection and how its conflicts are settled |
+| `Unshare` | end the sharing for now: the source is not used any more, the history waits for the other devices |
+| `Forget` | give up a collection for good, after `Unshare`; for a folder, `folder.Forget` |
 | `Scan`, `Changed` | look for changes here: in all of it, or in the items a watcher named |
 | `Sync` | one exchange, both ways, with every device in reach; the others must `Serve` |
 | `Serve` | keep in touch until the context ends |
@@ -162,7 +164,9 @@ deletion.
 on the computer. `ErrDamaged` from `Verify`: an item's bytes are not those that
 were signed. `ErrInUse`: the program runs twice. `ErrLoop`: an item is changed
 back and forth by itself, by a source or another program; its change waits,
-longer each time, and a new one made here goes at once.
+longer each time, and a new one made here goes at once. `ErrClosed`: the node
+was closed. `ErrNoLock`, told to `OnError`: there are no locks here, so a second
+start is not stopped.
 
 **Connections of your own.** `Connect` runs the exchange over any connection
 whose other end you have made sure of; `Session` has `Run`, `Pull`, `Sync` and

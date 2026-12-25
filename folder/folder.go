@@ -468,6 +468,18 @@ func (f *Folder) Watch(ctx context.Context) error {
 	}
 }
 
+// Forget gives up a folder that is not to be shared here again, after its Close:
+// see yggsync.Node.Forget. The files stay, those in ".yggsync" too.
+func Forget(n *yggsync.Node, name string) error {
+	if err := errors.Join(n.Forget(name), n.Forget(name+"#attrs")); err != nil {
+		return err
+	}
+	if err := os.Remove(filepath.Join(n.Dir(), "folder", short(name))); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	return nil
+}
+
 // Close ends the sharing. The files stay.
 func (f *Folder) Close() error {
 	f.stop()
