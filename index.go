@@ -62,6 +62,7 @@ type line struct {
 	Lack   *lack   `json:"lack,omitempty"`
 	Unread string  `json:"unread,omitempty"` // a key of index.unread
 	Read   string  `json:"read,omitempty"`   // one no more in it
+	Forgot uint64  `json:"forgot,omitempty"`
 }
 
 // lack is of an item the others have and this device does not keep.
@@ -104,6 +105,7 @@ type index struct {
 	order   []place // by seq; one whose entry has another seq is out of date
 	cursors map[string]cursor
 	seen    map[string]Seen // by device, this one too
+	forgot  uint64          // the last number this writer gave of what is in no entry any more
 	unread  map[string]bool // what the first look could not read: how old it is, is not known either
 	fresh   bool            // the epoch began with this opening
 	lacks   map[string]string
@@ -153,6 +155,8 @@ func parseIndex(data []byte, path, self string) (x *index, whole bool) {
 			x.unread[l.Unread] = true
 		case l.Read != "":
 			delete(x.unread, l.Read)
+		case l.Forgot != 0:
+			x.forgot = l.Forgot
 		case l.Looked:
 			x.looked = true
 		case l.Shown != 0:
@@ -162,6 +166,7 @@ func parseIndex(data []byte, path, self string) (x *index, whole bool) {
 			// One with none is of v0.0.2.
 			x.writer, x.looked = cmp.Or(l.Writer, self), l.Writer == ""
 			x.seq = max(x.seq, l.Seq)
+			x.forgot = 0
 		}
 	}
 	return x, whole && x.epoch != ""
@@ -200,7 +205,7 @@ func openIndex(path, self string) (*index, error) {
 func (x *index) begin() {
 	id := rand.Text()[:10]
 	x.epoch, x.shown = fmt.Sprintf("%013d-%s", time.Now().UnixMilli(), id), 0
-	x.writer, x.looked = x.self+"/"+id, false
+	x.writer, x.looked, x.forgot = x.self+"/"+id, false, 0
 }
 
 func (x *index) close() error {
@@ -235,6 +240,9 @@ func (x *index) rewrite() error {
 	}
 	if x.shown != 0 {
 		put(line{Shown: x.shown})
+	}
+	if x.forgot != 0 {
+		put(line{Forgot: x.forgot})
 	}
 	for _, p := range slices.Sorted(maps.Keys(x.cursors)) {
 		c := x.cursors[p]
@@ -362,8 +370,18 @@ func (x *index) set(e entry, told bool) {
 
 // drop forgets a key, as if it had never been.
 func (x *index) drop(key string) {
-	delete(x.entries, key)
+	x.forget(key)
 	x.add(line{Drop: key})
+	x.add(line{Forgot: x.forgot})
+}
+
+// forget is drop in memory alone. Of the key's versions this writer's part is
+// noted: made again on another device, the item comes back with it.
+func (x *index) forget(key string) {
+	if e := x.entries[key]; e != nil {
+		x.forgot = max(x.forgot, e.Version[x.writer])
+		delete(x.entries, key)
+	}
 }
 
 // lack notes that this device does not keep an item ("": it does).
@@ -454,7 +472,10 @@ func (x *index) since(after uint64, size int) (out []Record, last uint64, more b
 		if e.Ignored {
 			continue
 		}
-		size -= 300 + len(e.Key)*6 + len(e.Meta)*6 + len(e.Blocks)*4/3 + 250 + 80*len(e.Version)
+		size -= 300 + len(e.Key)*6 + len(e.Meta)*6 + len(e.Blocks)*4/3 + 250 + 25*len(e.Version)
+		for w := range e.Version {
+			size -= len(w)
+		}
 		if size < 0 && len(out) > 0 {
 			return out, last, true
 		}

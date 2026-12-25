@@ -123,7 +123,7 @@ func (f *Folder) bring(ctx context.Context, from, key string, at time.Time, stam
 		}
 	}
 	unlock(r, tmp)
-	it := yggsync.Item{Key: key, Size: fi.Size(), Modified: at.UnixMilli()}
+	it := yggsync.Item{Key: key, Size: fi.Size(), Modified: at.UnixMilli(), Private: fi.Mode()&0o077 == 0 && !f.noExec}
 	if fi.Mode()&0o111 != 0 && !f.noExec {
 		it.Meta = metaExec
 	}
@@ -138,6 +138,13 @@ func (f *Folder) bring(ctx context.Context, from, key string, at time.Time, stam
 	if _, err := f.place(r, tmp, it, old); err != nil {
 		_ = r.Remove(tmp)
 		return err
+	}
+	if it.Private { // it was so before: for all
+		f.mu.Lock()
+		if f.state.Held[key][attrPrivate].Not {
+			f.drop(key, attrPrivate)
+		}
+		f.mu.Unlock()
 	}
 	return f.changed(ctx, key)
 }

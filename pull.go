@@ -47,7 +47,11 @@ func (s *Session) pull(ctx context.Context, c *collection) error {
 			pageErr = errors.New("yggsync: the peer's index does not go on")
 			break
 		}
-		if pageErr = s.node.learnAll(p.Keys); pageErr != nil {
+		if len(p.Epoch) > maxEpoch {
+			pageErr = errors.New("yggsync: the peer's index has no right name")
+			break
+		}
+		if pageErr = s.node.learnAll(s.peer, p.Keys, c.name, p.Records, p.Seen); pageErr != nil {
 			break
 		}
 		fs, gone := s.takeAll(ctx, c, p.Records)
@@ -158,6 +162,13 @@ func (s *Session) takeSome(ctx context.Context, c *collection, rs []*Record, qui
 				return
 			}
 			switch {
+			case errors.Is(err, errMalformed):
+				key := r.Key
+				if len(key) > maxKey || !utf8.ValidString(key) {
+					key = ""
+				}
+				s.node.failed(c, key, err)
+				return
 			case errors.Is(err, ErrRefused):
 				s.node.failed(c, r.Key, err)
 				c.lack(r.Key, lackRefused)
@@ -218,7 +229,11 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error
 	n := s.node
 	var got Staged
 	defer func() {
-		if got != nil {
+		switch {
+		case got == nil:
+		case errors.Is(err, ErrRefused) || errors.Is(err, ErrIgnored): // nobody goes on with it
+			_ = got.Remove()
+		default:
 			got.Close()
 		}
 	}()
@@ -229,7 +244,7 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error
 		if l != nil {
 			ours = l.Version[c.idx.writer]
 		}
-		if r.Version[c.idx.writer] > ours && (l != nil || !r.Deleted) { // one deleted we may have forgotten (Trim)
+		if r.Version[c.idx.writer] > max(ours, c.idx.forgot) && (l != nil || !r.Deleted) { // one deleted we may have forgotten (Trim)
 			n.restoredLocked(c)
 		}
 		err := n.lookLocked(c, r.Key, false)
@@ -267,6 +282,11 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error
 				got = nil
 			}
 			return nil
+		}
+		if src, ok := c.src.(Chooser); ok {
+			if err := src.Takes(r.item()); err != nil {
+				return err
+			}
 		}
 		f, err := s.fetch(ctx, c, r, l)
 		if err != nil {
@@ -312,6 +332,7 @@ func (n *Node) settleLocked(c *collection, r *Record, got Staged, peer string) (
 		// No change of ours: all that join the two come to this version
 		// with this content.
 		e.Modified = max(l.Modified, r.Modified)
+		e.Private = l.Private || r.Private
 		e.Stamp = l.Stamp
 		return true, false, n.setLocked(c, e, nil)
 	}
@@ -353,7 +374,7 @@ func (n *Node) settleLocked(c *collection, r *Record, got Staged, peer string) (
 	if mine {
 		e.Record = Record{
 			Key: l.Key, Version: e.Version, Deleted: l.Deleted, Size: l.Size,
-			Meta: l.Meta, Modified: l.Modified, Blocks: l.Blocks,
+			Meta: l.Meta, Modified: l.Modified, Private: l.Private, Blocks: l.Blocks,
 		}
 		e.Stamp = l.Stamp
 		return true, false, n.setLocked(c, e, nil)
@@ -419,7 +440,7 @@ func (n *Node) mergeLocked(c *collection, l *entry, r *Record, e entry, got Stag
 		}
 		return false, false, nil
 	}
-	e.Meta, e.Modified, e.Size = win.Meta, win.Modified, int64(len(out))
+	e.Meta, e.Modified, e.Size, e.Private = win.Meta, win.Modified, int64(len(out)), l.Private || r.Private
 	if e.Blocks, err = hashBlocks(bytes.NewReader(out), e.Size); err != nil {
 		return false, false, err
 	}
@@ -483,7 +504,8 @@ func (n *Node) copyLocked(c *collection, l *entry, r *Record, got Staged, mine b
 		defer f.Close()
 		from = f
 	}
-	it := Item{Key: key, Size: lost.Size, Meta: lost.Meta, Modified: lost.Modified}
+	it := lost.item()
+	it.Key = key
 	if _, err := c.src.Put(it, sectionOf(from, lost.Size), stamp); err != nil {
 		return err
 	}

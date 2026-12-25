@@ -1,6 +1,7 @@
 package yggsync
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -19,14 +20,41 @@ const (
 	frameJSON  = 0
 	frameBytes = 1
 
-	maxFrame    = 32 << 20 // the record of one item has up to 2048 hashes, far less
-	maxHeld     = 64 << 20 // of a device's frames at once: with more its connection ends
+	maxJSON     = 8 << 20  // the record of one item has up to 2048 hashes, a page about pageSize: far less
+	maxBytes    = 1 << 20  // pieceSize, and the number
+	maxHeld     = 16 << 20 // of a device's frames at once: with more its connection ends
 	maxRequests = 1024     // of a device's at once: more are refused
 	atOnce      = 32       // of a connection's answered at once
 
 	callTime  = time.Minute
 	writeTime = time.Minute
 )
+
+// list is a JSON array of a message. It takes many times the memory its text
+// does when its elements are next to nothing: one whose elements are shorter than
+// any true one is refused as it is read.
+type list[T any] []T
+
+const minElement = 64 // bytes: a signature alone is longer
+
+func (l *list[T]) UnmarshalJSON(b []byte) error {
+	d := json.NewDecoder(bytes.NewReader(b))
+	if t, err := d.Token(); err != nil || t != json.Delim('[') {
+		return err // "null" is none
+	}
+	*l = nil
+	for d.More() {
+		var x T
+		if err := d.Decode(&x); err != nil {
+			return err
+		}
+		if *l = append(*l, x); int64(len(*l))*minElement > d.InputOffset() {
+			return errors.New("a list of nothing")
+		}
+	}
+	_, err := d.Token()
+	return err
+}
 
 type message struct {
 	RPC    string          `json:"jsonrpc"`
@@ -218,7 +246,7 @@ func (r *rpc) read(ctx context.Context, answering *sync.WaitGroup) error {
 			return err
 		}
 		n := binary.BigEndian.Uint32(head[1:])
-		if n > maxFrame {
+		if n > maxJSON || head[0] == frameBytes && n > maxBytes {
 			return errors.New("a frame too long")
 		}
 		size := int(n)

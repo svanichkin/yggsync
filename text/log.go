@@ -98,6 +98,9 @@ func (q *sequence) apply(s *section) (moved, whole bool) {
 				return moved, false
 			}
 			skip := int(w.next - o.n) // of one that has grown since
+			if skip > 0 && !(id{w, w.next - 1}).known() {
+				return moved, false // it was something else before: no writer of ours does so
+			}
 			t := &span{id: id{w, w.next}, size: o.size - skip, left: o.left, right: o.right, dead: o.kind == opDead}
 			if skip > 0 {
 				t.left = id{w, w.next - 1}
@@ -147,7 +150,7 @@ func (k ids) wholly() bool {
 func (s *section) forget() *section {
 	out := &section{w: s.w}
 	for _, o := range s.ops {
-		if o.kind != opInsert || o.n+uint32(o.size) > s.w.next {
+		if o.kind != opInsert || o.n+uint32(o.size) > s.w.next || !(ids{id{s.w, o.n}, o.size}).wholly() {
 			out.add(o)
 			continue
 		}

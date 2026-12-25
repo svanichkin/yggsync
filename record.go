@@ -6,6 +6,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"unicode/utf8"
 )
@@ -43,12 +44,13 @@ type Record struct {
 	Deleted  bool    `json:"deleted,omitempty"`
 	Size     int64   `json:"size,omitempty"`
 	Meta     string  `json:"meta,omitempty"`
-	Modified int64   `json:"modified"`         // Unix milliseconds
-	Blocks   []byte  `json:"blocks,omitempty"` // the blocks' SHA-256, one after another
-	Seq      uint64  `json:"seq"`              // where it is in its device's index
-	By       string  `json:"by"`               // Signed.By
-	Signer   []byte  `json:"signer"`           // Signed.Signer
-	Sig      []byte  `json:"sig"`              // Signed.Sig
+	Modified int64   `json:"modified"`          // Unix milliseconds
+	Blocks   []byte  `json:"blocks,omitempty"`  // the blocks' SHA-256, one after another
+	Private  bool    `json:"private,omitempty"` // Item.Private: a hint, not signed
+	Seq      uint64  `json:"seq"`               // where it is in its device's index
+	By       string  `json:"by"`                // Signed.By
+	Signer   []byte  `json:"signer"`            // Signed.Signer
+	Sig      []byte  `json:"sig"`               // Signed.Sig
 }
 
 // id names the content ("" for a deleted one): records with one id are of
@@ -73,24 +75,42 @@ func (r *Record) blockAt(i int64) (off, n int64) {
 	return i * b, min(b, r.Size-i*b)
 }
 
+// errMalformed: a record that can never be taken. It is passed over, and told of:
+// what comes after it is not to wait for it.
+var errMalformed = errors.New("yggsync: a malformed record")
+
+const (
+	maxWriter  = 128       // the length of a writer's name: an address and an index's
+	maxVersion = 256 << 10 // of all the names in a version
+)
+
 // check is of a record another device sent.
 func (r *Record) check(n *Node, collection string) error {
+	if err := r.form(); err != nil {
+		return fmt.Errorf("%w: %w", errMalformed, err)
+	}
+	return r.change(collection).check(n)
+}
+
+// form is whether it can be a record at all, whoever signed it.
+func (r *Record) form() error {
 	if err := checkItem(Item{Key: r.Key, Meta: r.Meta, Size: r.Size}); err != nil {
 		return err
 	}
 	if len(r.Version) == 0 {
-		return errors.New("a record with no version")
+		return errors.New("no version")
 	}
-	for _, n := range r.Version {
-		if n > 1<<53 {
-			return errors.New("a version's number out of range")
+	size := 0
+	for w, n := range r.Version {
+		if size += len(w); n > 1<<53 || len(w) > maxWriter || size > maxVersion {
+			return errors.New("a version out of range")
 		}
 	}
 	if r.Deleted && (r.Size != 0 || r.Meta != "" || len(r.Blocks) != 0) ||
 		int64(len(r.Blocks)) != blockCount(r.Size)*hashSize {
-		return errors.New("a record's blocks are not of its size")
+		return errors.New("its blocks are not of its size")
 	}
-	return r.change(collection).check(n)
+	return nil
 }
 
 // checkItem: what is not UTF-8 would be another one in the journal, that is

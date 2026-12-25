@@ -6,13 +6,17 @@ import (
 	"slices"
 )
 
+const deepest = 64 // times each line is looked at, about: a true text needs a few
+
 // Lines gives for each line of a the line of b it is, or -1; in order. It
-// begins with the lines there is one of on both sides (a "patience" diff).
+// begins with the lines there is one of on both sides (a "patience" diff). Texts
+// made for it to take for ever are given up: what was not looked at is -1.
 func Lines(a, b [][]byte) []int {
 	out := make([]int, len(a))
 	for i := range out {
 		out[i] = -1
 	}
+	work := deepest * (len(a) + len(b) + 100)
 	var in func(a0, a1, b0, b1 int)
 	in = func(a0, a1, b0, b1 int) {
 		for a0 < a1 && b0 < b1 && bytes.Equal(a[a0], b[b0]) {
@@ -24,6 +28,9 @@ func Lines(a, b [][]byte) []int {
 			out[a1] = b1
 		}
 		if a0 == a1 || b0 == b1 {
+			return
+		}
+		if work -= a1 - a0 + b1 - b0; work < 0 {
 			return
 		}
 		type seen struct{ inA, inB, at int }

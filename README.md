@@ -53,9 +53,11 @@ go f.Watch(ctx) // looks through it each minute; watch.Folder(ctx, f) sees at on
 
 What is replaced or deleted is kept for 30 days (`Old`, `Restore`). While its
 disk is not connected the folder is waited for, and nothing is deleted. Texts
-changed in different lines are merged. Symbolic links are not synced. A folder
-is for one program at a time (`ErrInUse`); that is not seen between two
-computers that share a network disk, so sync such a folder from one of them.
+changed in different lines are merged. Symbolic links are not synced. What only
+its owner may read (mode 0600, a folder's 0700) is closed on the other devices
+too; opened on one, it stays closed on the others. A folder is for one program
+at a time (`ErrInUse`); that is not seen between two computers that share a
+network disk, so sync such a folder from one of them.
 
 **Keys and values**
 
@@ -241,8 +243,9 @@ Two things to mind:
   one that leads out of its folder: `..`, an absolute path, a symbolic link.
 
 `sourcetest.Run` checks a source of yours. A source may also be a `Flusher`
-(waits for the disk once for many items) or a `Stager` (puts large items
-together in place), and may answer `ErrAway` and `ErrIgnored`.
+(waits for the disk once for many items), a `Stager` (puts large items
+together in place) or a `Chooser` (says by size what it cannot take, before it
+is fetched), and may answer `ErrAway` and `ErrIgnored`.
 
 A small source in memory is in [`yggtest/ygg_test.go`](yggtest/ygg_test.go).
 
@@ -279,7 +282,8 @@ on every device.
 | --- | --- |
 | A stranger connects | not one of the devices (`Add`): reset at once, before a byte is read, with nothing said, kept or started for it |
 | Strangers connect in their thousands | the same for each; out of files, `Serve` waits and goes on |
-| One of your devices floods the others | at most 64 MiB of requests, 1024 requests and 8 connections of one device at once; past that it is refused or cut off |
+| One of your devices floods the others | at most 16 MiB of requests, 1024 requests and 8 connections of one device at once; past that it is refused or cut off |
+| One of your devices sends what no device could make | the record is passed over and told to `OnError`; the rest goes on |
 | Bytes spoiled on the way or by a disk | hashes do not match: not put; `Verify` finds them on this device |
 | A device alters another's change as it passes it on | the signature does not match |
 | An entry of the journal changed, taken out of the middle or moved | the chain breaks; `History` and `Verify` tell |

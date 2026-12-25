@@ -2,6 +2,7 @@ package yggsync
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
@@ -49,9 +50,15 @@ func used(dir string) bool {
 type known struct {
 	Key []byte `json:"key"`
 	Met bool   `json:"met,omitempty"` // it said so itself, from its own address
+	// From is the device that told of it, if not itself.
+	From string `json:"from,omitempty"`
 }
 
-const maxKeys = 16 // of one device: it made itself anew so many times
+const (
+	maxKeys = 16   // of one device, that another tells of: it made itself anew so many times
+	maxTold = 1024 // of all, that one device tells of
+	maxMet  = 64   // of one device, that it said itself
+)
 
 func loadSelf(dir string) (self, error) {
 	s := self{Keys: map[string][]known{}}
@@ -248,11 +255,10 @@ func (n *Node) knows(address string, key []byte) (ok, met bool) {
 	return false, false
 }
 
-// learn takes the device's key: from itself (met), or from another of ours
-// that has a change signed with it. A device may have had several: made
-// anew, it has a new one, and its changes of before go on being passed
-// round. One that signs with its node's key has no other.
-func (n *Node) learn(address string, key []byte, met bool) error {
+// learn takes the device's key from itself. A device may have had several: made
+// anew, it has a new one, and its changes of before go on being passed round. One
+// that signs with its node's key has no other.
+func (n *Node) learn(address string, key []byte) error {
 	if len(key) != ed25519.PublicKeySize {
 		return nil
 	}
@@ -263,15 +269,24 @@ func (n *Node) learn(address string, key []byte, met bool) error {
 	}
 	was := n.self.Keys[address]
 	i := slices.IndexFunc(was, func(k known) bool { return bytes.Equal(k.Key, key) })
-	if i >= 0 && (was[i].Met || !met) || !met && (len(was) >= maxKeys || AddressOf(key) == address ||
-		slices.ContainsFunc(was, func(k known) bool { return AddressOf(k.Key) == address })) {
+	if i >= 0 && was[i].Met {
 		return n.savedLocked()
 	}
 	ks := slices.Clone(was)
 	if i >= 0 {
-		ks[i].Met = true
+		ks[i].Met, ks[i].From = true, ""
 	} else {
-		ks = append(ks, known{key, met})
+		ks = append(ks, known{Key: key, Met: true})
+	}
+	met := 0
+	for _, k := range ks {
+		if k.Met {
+			met++
+		}
+	}
+	if met > maxMet { // it gives out keys: the first goes
+		first := slices.IndexFunc(ks, func(k known) bool { return k.Met })
+		ks = slices.Delete(ks, first, first+1)
 	}
 	n.self.Keys[address] = ks
 	return n.saveLocked()
@@ -291,16 +306,60 @@ func (n *Node) keysOf(addresses map[string]bool) map[string][][]byte {
 	return out
 }
 
-func (n *Node) learnAll(keys map[string][][]byte) error {
-	for a, ks := range keys {
-		if _, ok := parse(a); !ok {
-			continue
+// learnAll takes from a peer the keys of other devices that these records and
+// statements of the collection are signed with, and no more: each has to be of
+// use at once.
+func (n *Node) learnAll(peer string, all keys, collection string, rs []Record, ss []Seen) error {
+	type pair struct{ by, key string }
+	need := map[pair]bool{}
+	want := func(by string, key []byte, signed func() bool) {
+		p := pair{by, string(key)}
+		if _, ok := parse(by); ok && len(key) == ed25519.PublicKeySize && !need[p] &&
+			slices.ContainsFunc(all[by], func(k []byte) bool { return bytes.Equal(k, key) }) && !n.signs(by, key) && signed() {
+			need[p] = true
 		}
+	}
+	for i := range rs {
+		want(rs[i].By, rs[i].Signer, func() bool { return rs[i].form() == nil && rs[i].change(collection).signed() })
+	}
+	for i := range ss {
+		want(ss[i].Device, ss[i].Signer, func() bool { return ss[i].signed(collection) })
+	}
+	if len(need) == 0 {
+		return nil
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed {
+		return ErrClosed
+	}
+	told := 0 // by this peer: what one says leaves room for the others'
+	for _, ks := range n.self.Keys {
 		for _, k := range ks {
-			if err := n.learn(a, k, false); err != nil {
-				return err
+			if !k.Met && k.From == peer {
+				told++
 			}
 		}
 	}
-	return nil
+	news := false
+	for _, p := range slices.SortedFunc(maps.Keys(need), func(a, b pair) int { return cmp.Or(cmp.Compare(a.by, b.by), cmp.Compare(a.key, b.key)) }) {
+		was, of := n.self.Keys[p.by], 0
+		has := false
+		for _, k := range was {
+			has = has || string(k.Key) == p.key || AddressOf(k.Key) == p.by
+			if !k.Met && k.From == peer {
+				of++
+			}
+		}
+		if has || of >= maxKeys || told >= maxTold {
+			continue
+		}
+		n.self.Keys[p.by] = append(slices.Clone(was), known{Key: []byte(p.key), From: peer})
+		told++
+		news = true
+	}
+	if !news {
+		return nil
+	}
+	return n.saveLocked()
 }

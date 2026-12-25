@@ -160,6 +160,7 @@ type collection struct {
 	notes []note                      // to be told of by unlock
 
 	reminded bool        // remindedLocked has told
+	anew     time.Time   // when a peer that asked past the end had the index begun anew
 	closed   bool        // Unshare, Close
 	away     atomic.Bool // ErrAway
 }
@@ -196,7 +197,7 @@ func (c *collection) merges(rs ...*Record) bool {
 }
 
 func (r *Record) item() Item {
-	return Item{Key: r.Key, Size: r.Size, Meta: r.Meta, Modified: r.Modified}
+	return Item{Key: r.Key, Size: r.Size, Meta: r.Meta, Modified: r.Modified, Private: r.Private}
 }
 
 type keyLock struct {
@@ -311,7 +312,7 @@ func Open(cfg Config) (node *Node, err error) {
 	}
 	n.self.Address = n.address
 	if AddressOf(n.public()) != n.address { // told of with what it signed
-		if err := n.learn(n.address, n.public(), true); err != nil {
+		if err := n.learn(n.address, n.public()); err != nil {
 			return nil, err
 		}
 	}
@@ -332,13 +333,18 @@ func Open(cfg Config) (node *Node, err error) {
 	if n.self.Lost && cfg.OnError != nil {
 		cfg.OnError("", "", errLost)
 	}
-	parts, _ := os.ReadDir(filepath.Join(cfg.Dir, "tmp"))
+	n.dropParts()
+	return n, nil
+}
+
+// dropParts clears away the downloads nobody went on with.
+func (n *Node) dropParts() {
+	parts, _ := os.ReadDir(filepath.Join(n.cfg.Dir, "tmp"))
 	for _, p := range parts {
 		if i, err := p.Info(); err == nil && time.Since(i.ModTime()) > partLife {
-			_ = os.Remove(filepath.Join(cfg.Dir, "tmp", p.Name()))
+			_ = os.Remove(filepath.Join(n.cfg.Dir, "tmp", p.Name()))
 		}
 	}
-	return n, nil
 }
 
 // findAddress is this device's address: what the app says, what the network
@@ -818,7 +824,7 @@ func (n *Node) lookLocked(c *collection, key string, told bool) error {
 		}
 		return err
 	}
-	r := Record{Key: key, Size: it.Size, Meta: it.Meta, Modified: it.Modified, Blocks: blocks}
+	r := Record{Key: key, Size: it.Size, Meta: it.Meta, Modified: it.Modified, Private: it.Private, Blocks: blocks}
 	writer := c.idx.writer
 	if r.Modified == 0 {
 		r.Modified = n.now().UnixMilli()
@@ -828,7 +834,7 @@ func (n *Node) lookLocked(c *collection, key string, told bool) error {
 	}
 	if e != nil && e.id() == r.id() { // only touched
 		same := *e
-		same.Stamp, same.Ignored = it.Stamp, false
+		same.Stamp, same.Ignored, same.Private = it.Stamp, false, it.Private
 		c.idx.set(same, e.Ignored)
 		return nil
 	}
@@ -920,7 +926,9 @@ func (n *Node) Items(name string) []Item {
 	var out []Item
 	for _, e := range c.idx.entries {
 		if !e.Deleted && !e.Ignored {
-			out = append(out, Item{Key: e.Key, Size: e.Size, Meta: e.Meta, Modified: e.Modified, Stamp: e.Stamp})
+			it := e.item()
+			it.Stamp = e.Stamp
+			out = append(out, it)
 		}
 	}
 	slices.SortFunc(out, func(a, b Item) int { return cmp.Compare(a.Key, b.Key) })

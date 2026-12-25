@@ -15,6 +15,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sync"
 	"time"
@@ -59,6 +60,7 @@ type journal struct {
 	hashes [][32]byte // of the entries there are, up to the last
 	dirty  bool
 	seqs   map[string]uint64 // by collection, the last one there is
+	read   int               // by so many just now (events)
 }
 
 type journalLine struct {
@@ -75,21 +77,29 @@ func hashOf(b []byte) string {
 // journal there was put aside and a new one begun.
 func openJournal(path string, key ed25519.PrivateKey) (j *journal, damage, err error) {
 	j = &journal{path: path, key: key, seqs: map[string]uint64{}}
-	data, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	size, err := wholeLines(path)
+	if err != nil {
 		return nil, nil, err
 	}
-	// A last line cut short is the power gone while it was written.
-	if i := bytes.LastIndexByte(data, '\n') + 1; i < len(data) {
-		data = data[:i]
-		if err := os.Truncate(path, int64(i)); err != nil {
+	var in io.Reader = bytes.NewReader(nil)
+	if size > 0 { // read as it goes: it may be long
+		f, err := os.Open(path)
+		if err != nil {
 			return nil, nil, err
 		}
+		defer f.Close()
+		in = f
 	}
 	// Each entry has the hash of the one before: the signature of the last one
 	// is of them all. (History looks at each.)
-	for e, err := range readEvents(bytes.NewReader(data), key.Public().(ed25519.PublicKey), false) {
+	for e, err := range readEvents(in, key.Public().(ed25519.PublicKey), false) {
 		if err != nil {
+			if _, damaged := errors.AsType[*fs.PathError](err); damaged { // the disk's: nothing is known of what is there
+				return nil, nil, err
+			}
+			if f, ok := in.(*os.File); ok { // Windows gives no other name to one that is open
+				f.Close()
+			}
 			aside := fmt.Sprintf("%s.damaged-%d", path, time.Now().UnixMilli())
 			if err := os.Rename(path, aside); err != nil {
 				return nil, nil, err
@@ -103,16 +113,51 @@ func openJournal(path string, key ed25519.PrivateKey) (j *journal, damage, err e
 		j.hashes = append(j.hashes, rawHash(e.hash))
 		j.seqs[e.Change.Collection] = max(j.seqs[e.Change.Collection], e.Seq)
 	}
-	if j.f, err = os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil && len(data) == 0 {
+	if j.f, err = os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil && size == 0 {
 		disk.SyncDir(filepath.Dir(path))
 	}
 	return j, damage, err
 }
 
+// wholeLines is the length of the file up to its last line's end (0: there is
+// none). What is after it is cut off: the power was gone as it was written.
+func wholeLines(path string) (int64, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	defer f.Close()
+	size, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return 0, err
+	}
+	end, b := size, make([]byte, 64<<10)
+	for end > 0 {
+		from := max(0, end-int64(len(b)))
+		part := b[:end-from]
+		if _, err := f.ReadAt(part, from); err != nil {
+			return 0, err
+		}
+		if i := bytes.LastIndexByte(part, '\n'); i >= 0 {
+			end = from + int64(i) + 1
+			break
+		}
+		end = from
+	}
+	if end == size {
+		return end, nil
+	}
+	f.Close()
+	return end, os.Truncate(path, end)
+}
+
 type readEvent struct {
 	Event
 	hash string
-	line []byte
+	size int // of its line
 }
 
 func rawHash(s string) (h [32]byte) {
@@ -133,7 +178,7 @@ func readEvents(r io.Reader, key ed25519.PublicKey, each bool) iter.Seq2[readEve
 			_, end := b.Peek(1)
 			signed := each || end != nil
 			var l journalLine
-			e := readEvent{line: text}
+			e := readEvent{size: len(text)}
 			if err == nil {
 				err = json.Unmarshal(text, &l)
 			}
@@ -233,13 +278,27 @@ func (j *journal) close() error {
 func (j *journal) events() iter.Seq2[readEvent, error] {
 	return func(yield func(readEvent, error) bool) {
 		j.mu.Lock()
-		data, err := os.ReadFile(j.path)
+		f, err := os.Open(j.path)
+		var size int64
+		if err == nil {
+			if size, err = f.Seek(0, io.SeekEnd); err == nil {
+				j.read++
+			} else {
+				f.Close()
+			}
+		}
 		j.mu.Unlock()
 		if err != nil {
 			yield(readEvent{}, err)
 			return
 		}
-		readEvents(bytes.NewReader(data), j.key.Public().(ed25519.PublicKey), true)(yield)
+		defer func() {
+			f.Close()
+			j.mu.Lock()
+			j.read--
+			j.mu.Unlock()
+		}()
+		readEvents(io.NewSectionReader(f, 0, size), j.key.Public().(ed25519.PublicKey), true)(yield)
 	}
 }
 
@@ -248,19 +307,23 @@ func (j *journal) events() iter.Seq2[readEvent, error] {
 func (j *journal) trim(done func(*Event) bool) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	data, err := os.ReadFile(j.path)
+	if j.read > 0 && runtime.GOOS == "windows" {
+		return nil // it replaces no file that is open: the next time
+	}
+	in, err := os.Open(j.path)
 	if err != nil {
 		return err
 	}
-	cut, entries := 0, 0
-	for e, err := range readEvents(bytes.NewReader(data), j.key.Public().(ed25519.PublicKey), false) {
+	defer in.Close()
+	cut, entries := int64(0), 0
+	for e, err := range readEvents(in, j.key.Public().(ed25519.PublicKey), false) {
 		if err != nil {
 			return err
 		}
 		if e.N == j.n || !done(&e.Event) {
 			break
 		}
-		cut += len(e.line)
+		cut += int64(e.size)
 		entries++
 	}
 	if cut == 0 || j.f == nil {
@@ -268,7 +331,10 @@ func (j *journal) trim(done func(*Event) bool) error {
 	}
 	j.f.Close()
 	j.f = nil
-	if err = disk.Write(j.path, data[cut:]); err == nil {
+	if _, err = in.Seek(cut, io.SeekStart); err == nil {
+		err = disk.WriteFrom(j.path, in, func() { in.Close() })
+	}
+	if err == nil {
 		j.hashes = slices.Clone(j.hashes[entries:])
 	}
 	f, err2 := os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0o600)
@@ -298,6 +364,7 @@ func (n *Node) History() iter.Seq2[Event, error] {
 // (Forget). Serve trims by itself. With the list of the devices lost it does nothing
 // until all of it is given again (SetDevices).
 func (n *Node) Trim() error {
+	n.dropParts()
 	devices := n.Devices()
 	n.mu.Lock()
 	cols, lost := maps.Clone(n.cols), n.self.Lost
@@ -421,7 +488,7 @@ func (n *Node) forgetLocked(c *collection, seq uint64, before int64) error {
 			for _, p := range e.Past {
 				_ = os.Remove(n.basePath(c, k, p.ID))
 			}
-			delete(c.idx.entries, k)
+			c.idx.forget(k)
 			gone = true
 		}
 	}

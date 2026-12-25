@@ -37,7 +37,7 @@ func clone(r *os.Root, src *os.File, name string) error {
 // systemHolds leaves out com.apple.provenance: the system sets it by itself, and
 // takes no other value.
 func systemHolds(k string) bool {
-	return strings.HasPrefix(k, xattrPrefix) && k != "mac:com.apple.provenance" || k == attrHidden || k == attrLocked
+	return strings.HasPrefix(k, xattrPrefix) && k != "mac:com.apple.provenance" || k == attrHidden || k == attrLocked || k == attrPrivate
 }
 
 func flags(h *os.File) (uint32, error) {
@@ -66,6 +66,9 @@ func readAttrs(h *os.File) (map[string][]byte, error) {
 	if n&unix.UF_IMMUTABLE != 0 {
 		out[attrLocked] = []byte{}
 	}
+	if isPrivate(h) {
+		out[attrPrivate] = []byte{}
+	}
 	return out, nil
 }
 
@@ -85,6 +88,9 @@ func setFlag(h *os.File, k string, on bool) error {
 }
 
 func writeAttr(h *os.File, k string, v []byte) error {
+	if k == attrPrivate {
+		return setPrivate(h)
+	}
 	if k == attrHidden || k == attrLocked {
 		return setFlag(h, k, true)
 	}

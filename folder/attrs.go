@@ -20,16 +20,22 @@ import (
 const (
 	attrHidden = "hidden"
 	attrLocked = "locked" // "read-only" on Windows
+	// attrPrivate: only its owner may read it or look into it. Where it is taken
+	// away from a file on one device, it stays on the others: no device opens to
+	// the users of another what was closed there.
+	attrPrivate = "private"
 )
 
 const maxAttrs = 16 << 20 // of one file: as much as the core merges
 
 // held is an attribute this system, or this disk, does not keep; or one the
-// system changed as it was written: Has and Seen are what is there instead.
+// system changed as it was written: Has and Seen are what is there instead. Not:
+// it is there, and the record has none: for this device alone.
 type held struct {
 	Value []byte `json:"value"`
 	Has   bool   `json:"has,omitempty"`
 	Seen  []byte `json:"seen,omitempty"`
+	Not   bool   `json:"not,omitempty"`
 }
 
 type cachedAttrs struct {
@@ -101,6 +107,9 @@ func mergeAttrs(_ string, base, earlier, later []byte) ([]byte, error) {
 
 // ours is whether the attribute can be put on a file here.
 func (f *Folder) ours(name string) bool {
+	if name == attrPrivate && f.noExec { // nor does the disk keep this
+		return false
+	}
 	return (f.opts.Attrs == nil || f.opts.Attrs(name)) && systemHolds(name)
 }
 
@@ -136,6 +145,12 @@ func (f *Folder) all(key string, native map[string][]byte) map[string][]byte {
 	}
 	for k, h := range f.state.Held[key] {
 		v, has := native[k]
+		if h.Not {
+			if delete(out, k); !has {
+				f.drop(key, k) // opened here since
+			}
+			continue
+		}
 		if f.ours(k) && (has != h.Has || !bytes.Equal(v, h.Seen)) {
 			f.drop(key, k) // changed here since
 			continue
@@ -470,7 +485,7 @@ func (f *Folder) apply(r *os.Root, key string, fi fs.FileInfo, all map[string][]
 	f.dirty = true
 	delete(f.attrsAt, key)
 	for k := range native {
-		if _, ok := all[k]; !ok && k != attrLocked {
+		if _, ok := all[k]; !ok && k != attrLocked && k != attrPrivate {
 			if err := removeAttr(h, k); err != nil {
 				return fmt.Errorf("%s: %s: %w", key, k, err)
 			}
@@ -498,8 +513,12 @@ func (f *Folder) apply(r *os.Root, key string, fi fs.FileInfo, all map[string][]
 		if got, ok := now[k]; !f.ours(k) {
 			f.hold(key, k, held{Value: v})
 		} else if !ok || !bytes.Equal(got, v) {
-			f.hold(key, k, held{v, ok, got})
+			f.hold(key, k, held{Value: v, Has: ok, Seen: got})
 		}
+	}
+	_, shut := now[attrPrivate]
+	if _, ok := all[attrPrivate]; shut && !ok && f.ours(attrPrivate) {
+		f.hold(key, attrPrivate, held{Not: true, Has: true})
 	}
 	if fi.IsDir() {
 		return nil
@@ -508,8 +527,29 @@ func (f *Folder) apply(r *os.Root, key string, fi fs.FileInfo, all map[string][]
 	if fi, err = r.Lstat(p); err != nil {
 		return err
 	}
-	f.said[key] = twin{realStamp(fi), before}
+	if _, was := native[attrPrivate]; was == shut { // else the core is to look, for Item.Private
+		f.said[key] = twin{realStamp(fi), before}
+	}
 	return nil
+}
+
+// private is whether what is at key by fi is closed to the other users, not
+// for this device alone. f.mu is held.
+func (f *Folder) private(key string, fi fs.FileInfo) bool {
+	h, ok := f.state.Held[key][attrPrivate]
+	if !f.ours(attrPrivate) {
+		return ok && !h.Not
+	}
+	return fi.Mode()&0o077 == 0 && !(ok && h.Not)
+}
+
+// closed notes of a file or folder just made, that it is closed here, by a hint
+// (Item.Private) or by this user's umask: whether it is so for all, its
+// attributes will tell. f.mu is held.
+func (f *Folder) closed(key string) {
+	if f.ours(attrPrivate) && !hidden(key) && !f.state.Early[key] {
+		f.hold(key, attrPrivate, held{Not: true, Has: true})
+	}
 }
 
 // early gives a file that has just come the attributes that came before it.
@@ -548,7 +588,7 @@ func copyAttrs(r *os.Root, src *os.File, tmp string) {
 	defer w.Close()
 	has, _ := readAttrs(w)
 	for k, v := range all {
-		if had, ok := has[k]; k != attrLocked && (!ok || !bytes.Equal(had, v)) {
+		if had, ok := has[k]; k != attrLocked && k != attrPrivate && (!ok || !bytes.Equal(had, v)) {
 			_ = writeAttr(w, k, v)
 		}
 	}

@@ -5,6 +5,7 @@ import (
 	"crypto/ed25519"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -87,9 +88,13 @@ func (c *collection) without() (keys []string, more bool) {
 	return keys, false
 }
 
+// signed is whether the key in it signed it.
+func (s *Seen) signed(collection string) bool {
+	return s.Collection == collection && s.fits() && len(s.Signer) == ed25519.PublicKeySize && ed25519.Verify(s.Signer, s.message(), s.Sig)
+}
+
 func (s *Seen) check(n *Node, collection string) error {
-	if s.Collection != collection || len(s.Has) > maxSeen || len(s.Signer) != ed25519.PublicKeySize ||
-		!ed25519.Verify(s.Signer, s.message(), s.Sig) || !n.signs(s.Device, s.Signer) {
+	if !s.signed(collection) || !n.signs(s.Device, s.Signer) {
 		return errors.New("a statement not signed by its device")
 	}
 	if s.Full == nil || !ed25519.Verify(s.Signer, s.fullMessage(), s.Full) {
@@ -98,9 +103,43 @@ func (s *Seen) check(n *Node, collection string) error {
 	return nil
 }
 
-// seenLocked is all the statements known, to be passed on.
-func (c *collection) seenLocked() []Seen {
-	return slices.Collect(maps.Values(c.idx.seen))
+const maxEpoch = 64 // bytes, of an epoch's name and of an entry's hash
+
+// fits is whether it is no longer than a statement can be.
+func (s *Seen) fits() bool {
+	if len(s.Has) > maxSeen || len(s.Hash) > maxEpoch || len(s.Device) > maxEpoch || len(s.Sig) > maxEpoch || len(s.Full) > maxEpoch {
+		return false
+	}
+	size := 0
+	for _, k := range s.Without {
+		size += len(k) + 4
+	}
+	for d, p := range s.Has {
+		if len(d) > maxEpoch || len(p.Epoch) > maxEpoch {
+			return false
+		}
+	}
+	return size <= maxWithout
+}
+
+// seenLocked is the statements known, to be passed on: as many as a message has
+// room for, each time others if it has not for all.
+func (c *collection) seenLocked() (out []Seen) {
+	size := 0
+	for _, s := range c.idx.seen {
+		if !s.fits() { // from a version that took any
+			continue
+		}
+		b, err := json.Marshal(s)
+		if err != nil {
+			continue
+		}
+		if size += len(b); size > maxJSON/2 {
+			break
+		}
+		out = append(out, s)
+	}
+	return out
 }
 
 // hearLocked keeps the statements that are news, of our devices.

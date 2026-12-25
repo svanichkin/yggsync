@@ -53,9 +53,9 @@ func (f *Folder) stamp(key string, fi fs.FileInfo) string {
 // item is what is at key by fi. f.mu is held.
 func (f *Folder) item(key string, fi fs.FileInfo) yggsync.Item {
 	if fi.IsDir() {
-		return yggsync.Item{Key: key, Meta: metaDir, Modified: dirTime, Stamp: metaDir}
+		return yggsync.Item{Key: key, Meta: metaDir, Modified: dirTime, Private: f.private(key, fi), Stamp: metaDir}
 	}
-	it := yggsync.Item{Key: key, Size: fi.Size(), Modified: max(1, fi.ModTime().UnixMilli()), Stamp: f.stamp(key, fi)}
+	it := yggsync.Item{Key: key, Size: fi.Size(), Private: f.private(key, fi), Modified: max(1, fi.ModTime().UnixMilli()), Stamp: f.stamp(key, fi)}
 	switch {
 	case f.noExec:
 		it.Meta = yggsync.SameMeta + metaExec
@@ -77,7 +77,15 @@ func (f *Folder) stat(r *os.Root, key string) (yggsync.Item, error) {
 	if fi.IsDir() && (hidden(key) || f.passing(r, key)) {
 		return yggsync.Item{}, fs.ErrNotExist
 	}
-	return f.item(key, fi), nil
+	it := f.item(key, fi)
+	for i, c := range key { // closed by a folder it is in
+		if c == '/' && !it.Private && !hidden(key) {
+			if d, err := r.Lstat(f.at(key[:i])); err == nil {
+				it.Private = f.private(key[:i], d)
+			}
+		}
+	}
+	return it, nil
 }
 
 func (c content) Stat(key string) (yggsync.Item, error) {
@@ -295,7 +303,13 @@ func (f *Folder) place(r *os.Root, tmp string, it yggsync.Item, old string) (ygg
 	if mode &^= 0o111; it.Meta == metaExec {
 		mode |= mode & 0o444 >> 2
 	}
+	closed := false
 	if !f.noExec {
+		was := mode
+		if it.Private {
+			mode &^= 0o077
+		}
+		closed = mode&0o077 == 0 && (fi == nil || mode != was)
 		if err := r.Chmod(tmp, mode); err != nil {
 			return yggsync.Item{}, err
 		}
@@ -335,6 +349,10 @@ func (f *Folder) place(r *os.Root, tmp string, it yggsync.Item, old string) (ygg
 		f.exact[it.Key] = true
 	}
 	delete(f.said, it.Key)
+	if closed && !(it.Private && f.copies[it.Key]) {
+		f.closed(it.Key)
+	}
+	delete(f.copies, it.Key)
 	f.early(r, it.Key)
 	if fi, err = r.Lstat(p); err != nil {
 		return yggsync.Item{}, err
@@ -416,13 +434,20 @@ func (f *Folder) putDir(r *os.Root, it yggsync.Item, old string) (yggsync.Item, 
 		return yggsync.Item{}, err
 	}
 	f.settled(it.Key)
+	if fi, err := r.Lstat(f.at(it.Key)); err == nil && it.Private && !f.noExec && fi.Mode()&0o077 != 0 {
+		if err := r.Chmod(f.at(it.Key), fi.Mode()&^0o077); err != nil {
+			return yggsync.Item{}, err
+		}
+		f.closed(it.Key)
+	}
 	f.early(r, it.Key)
 	return f.item(it.Key, dirInfo{}), nil
 }
 
 type dirInfo struct{ fs.FileInfo }
 
-func (dirInfo) IsDir() bool { return true }
+func (dirInfo) IsDir() bool       { return true }
+func (dirInfo) Mode() fs.FileMode { return fs.ModeDir | 0o755 }
 
 // mkdirs makes the folder key and those it is in. f.mu is held.
 func (f *Folder) mkdirs(r *os.Root, key string) error {
@@ -454,6 +479,9 @@ func (f *Folder) mkdirs(r *os.Root, key string) error {
 	if !strings.HasPrefix(key, service) {
 		f.state.Made[key] = true
 		f.dirty = true
+		if fi, err := r.Lstat(p); err == nil && !f.noExec && fi.Mode()&0o077 == 0 {
+			f.closed(key)
+		}
 	}
 	if f.anyCase {
 		f.exact[key] = true

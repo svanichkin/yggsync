@@ -21,6 +21,10 @@ type Item struct {
 	// changes made apart, the later one wins. 0: the source does not know;
 	// it is when the core came upon the change.
 	Modified int64
+	// Private: on this device it is closed to the other users of the computer. The
+	// others are told, so that it is so from the start where it is put. It is no
+	// change of the item.
+	Private bool
 	// Stamp is another one whenever the item may have changed (for a file:
 	// its time, size and inode). It stays on this device, is UTF-8 and never "".
 	Stamp string
@@ -86,6 +90,13 @@ type Stager interface {
 	// PutStaged is Put with the bytes in s, which is closed by it and becomes
 	// the item. On an error s stays as it was.
 	PutStaged(it Item, s Staged, old string) (Item, error)
+}
+
+// Chooser is a Source that says by an item's Size and Meta whether it can take
+// it, before its bytes are asked for: nil, ErrRefused or ErrIgnored.
+type Chooser interface {
+	Source
+	Takes(it Item) error
 }
 
 // Staged is a file an item is put together in.

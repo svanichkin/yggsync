@@ -4,7 +4,7 @@ go 1.27
 
 require (
 	github.com/fsnotify/fsnotify v1.9.0
-	github.com/svanichkin/yggsync v0.0.6
+	github.com/svanichkin/yggsync v0.0.7
 )
 
 require (

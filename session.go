@@ -1,6 +1,7 @@
 package yggsync
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
@@ -42,18 +43,18 @@ type indexAsk struct {
 }
 
 type indexPage struct {
-	Epoch   string   `json:"epoch"`
-	Last    uint64   `json:"last"`
-	More    bool     `json:"more,omitempty"`
-	Records []Record `json:"records"`
-	Seen    []Seen   `json:"seen,omitempty"` // with the last page
-	Keys    keys     `json:"keys,omitempty"` // of those who signed all this
+	Epoch   string       `json:"epoch"`
+	Last    uint64       `json:"last"`
+	More    bool         `json:"more,omitempty"`
+	Records list[Record] `json:"records"`
+	Seen    list[Seen]   `json:"seen,omitempty"` // with the last page
+	Keys    keys         `json:"keys,omitempty"` // of those who signed all this
 }
 
 type seenMsg struct {
-	Collection string `json:"collection"`
-	Seen       []Seen `json:"seen"`
-	Keys       keys   `json:"keys,omitempty"`
+	Collection string     `json:"collection"`
+	Seen       list[Seen] `json:"seen"`
+	Keys       keys       `json:"keys,omitempty"`
 }
 
 // keys are what devices sign with, by address.
@@ -98,6 +99,7 @@ type Session struct {
 	mu      sync.Mutex
 	pending map[string]bool // the collections to tell of
 	pulling sync.Mutex
+	key     []byte // the peer's, as it said first
 }
 
 // Connect begins a session over conn with the device at the address peer, for
@@ -243,6 +245,21 @@ func (s *Session) pullSoon() {
 	}
 }
 
+// met learns the key the peer says it signs with: one in a session.
+func (s *Session) met(key []byte) error {
+	s.mu.Lock()
+	first := s.key == nil
+	if first {
+		s.key = append([]byte{}, key...)
+	}
+	same := bytes.Equal(s.key, key)
+	s.mu.Unlock()
+	if !same {
+		return errors.New("yggsync: the peer has said another key before")
+	}
+	return s.node.learn(s.peer, key)
+}
+
 func (s *Session) answer(ctx context.Context, method string, params json.RawMessage) (any, error) {
 	switch method {
 	case "hello":
@@ -253,7 +270,7 @@ func (s *Session) answer(ctx context.Context, method string, params json.RawMess
 		if h.Proto != protocol {
 			return nil, &rpcError{codeProto, fmt.Sprintf("speaks protocol %d alone", protocol)}
 		}
-		return s.hello(), s.node.learn(s.peer, h.Key, true)
+		return s.hello(), s.met(h.Key)
 	case "changed":
 		s.pullSoon()
 		return nil, nil
@@ -281,7 +298,7 @@ func (s *Session) answer(ctx context.Context, method string, params json.RawMess
 		if c == nil {
 			return nil, nil
 		}
-		if err := s.node.learnAll(m.Keys); err != nil {
+		if err := s.node.learnAll(s.peer, m.Keys, c.name, nil, m.Seen); err != nil {
 			return nil, err
 		}
 		c.mu.Lock()
@@ -312,6 +329,10 @@ func (n *Node) page(c *collection, a indexAsk) (*indexPage, error) {
 		return nil, errGone
 	}
 	if a.Epoch == c.idx.epoch && a.After > c.idx.seq {
+		if time.Since(c.anew) < time.Minute { // it was begun anew just now: nobody can have more of it
+			return nil, errGone
+		}
+		c.anew = time.Now()
 		n.restoredLocked(c)
 	}
 	if a.Epoch != c.idx.epoch {
@@ -394,7 +415,7 @@ func (s *Session) Pull(ctx context.Context) error {
 	if h.Proto != protocol {
 		return &rpcError{codeProto, fmt.Sprintf("speaks protocol %d", h.Proto)}
 	}
-	if err := s.node.learn(s.peer, h.Key, true); err != nil {
+	if err := s.met(h.Key); err != nil {
 		return err
 	}
 	var errs []error

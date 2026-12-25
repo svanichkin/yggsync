@@ -2,6 +2,7 @@
 package disk
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -49,7 +50,13 @@ var Sync = (*os.File).Sync
 
 // Write replaces the file whole, on the disk when it returns.
 func Write(path string, data []byte) error {
-	if err := write(path, data, Sync); err != nil {
+	return WriteFrom(path, bytes.NewReader(data), func() {})
+}
+
+// WriteFrom is Write of all there is to read; read is called when that was done,
+// before the file is replaced: it may be the one read from.
+func WriteFrom(path string, from io.Reader, read func()) error {
+	if err := write(path, from, Sync, read); err != nil {
 		return err
 	}
 	SyncDir(filepath.Dir(path))
@@ -59,16 +66,17 @@ func Write(path string, data []byte) error {
 // WriteSoft is Write that does not wait for the disk: with the power gone the
 // file may be empty, or in part.
 func WriteSoft(path string, data []byte) error {
-	return write(path, data, func(*os.File) error { return nil })
+	return write(path, bytes.NewReader(data), func(*os.File) error { return nil }, func() {})
 }
 
-func write(path string, data []byte, sync func(*os.File) error) error {
+func write(path string, from io.Reader, sync func(*os.File) error, read func()) error {
 	tmp := path + ".new"
 	f, err := Open(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC)
 	if err != nil {
 		return err
 	}
-	_, err = f.Write(data)
+	_, err = io.Copy(f, from)
+	read()
 	if err := errors.Join(err, sync(f), f.Close()); err != nil {
 		os.Remove(tmp)
 		return err

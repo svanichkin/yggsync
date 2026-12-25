@@ -41,6 +41,16 @@ func (f *Folder) beside(key string, at int64) string {
 
 // copy is yggsync.Options.Copy.
 func (f *Folder) copy(earlier, later yggsync.Item) string {
+	key := f.copyKey(earlier, later)
+	if key != "" && earlier.Private {
+		f.mu.Lock()
+		f.copies[key] = true
+		f.mu.Unlock()
+	}
+	return key
+}
+
+func (f *Folder) copyKey(earlier, later yggsync.Item) string {
 	switch {
 	case earlier.Meta == metaDir || hidden(earlier.Key):
 		return ""

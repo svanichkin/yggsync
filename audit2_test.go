@@ -303,7 +303,7 @@ func TestAfterClose(t *testing.T) {
 		"Remove": func() error { return old.Remove(addr(2)) }, "Remove unknown": func() error { return old.Remove(addr(9)) },
 		"Share": func() error { return old.Share("other", newMemory(), Options{}) }, "Forget": func() error { return old.Forget("c") },
 		"Serve": func() error { return old.Serve(ctx) }, "Sync": func() error { return old.Sync(ctx) },
-		"learn": func() error { return old.learn(addr(2), []byte(keyOf("x").Public().(ed25519.PublicKey)), true) },
+		"learn": func() error { return old.learn(addr(2), []byte(keyOf("x").Public().(ed25519.PublicKey))) },
 	} {
 		if err := do(); !errors.Is(err, ErrClosed) {
 			t.Errorf("%s: %v", name, err)

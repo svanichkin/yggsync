@@ -6,7 +6,9 @@
 //
 // Files, folders (empty ones too), the time of change, "executable" and the
 // files' attributes (tags, comments, "downloaded from the internet") are synced;
-// links, owners and rights are not.
+// links, owners and rights are not. But what only its owner may read, a key
+// (mode 0600), is so on the other devices too, from the start; opened on one of
+// them, it stays closed on the others.
 //
 // It keeps things of its own in the folder's ".yggsync": the versions replaced
 // and deleted (Old), files that come, what this system cannot keep. Nothing in
@@ -74,7 +76,7 @@ type Options struct {
 	Skip func(path string, dir bool) bool
 	// Attrs says which attributes are synced here (nil: all). Their names are
 	// as "mac:com.apple.metadata:_kMDItemUserTags", "linux:user.x",
-	// "win:Zone.Identifier", "hidden", "locked".
+	// "win:Zone.Identifier", "hidden", "locked", "private".
 	Attrs func(name string) bool
 	// KeepOld is how long versions replaced and deleted are kept (0: 30 days;
 	// less: not at all).
@@ -113,6 +115,7 @@ type Folder struct {
 	exact     map[string]bool   // names seen on the disk to the letter (anyCase)
 	said      map[string]twin   // stamps our own changes made another
 	awaited   map[string]bool   // files whose conflict came before the later version
+	copies    map[string]bool   // the keys of copies to be made here of a version that lost
 	taken     map[string]int64  // for the Resolver: the times of what other devices put here
 	state     state
 	dirty     bool
@@ -189,7 +192,7 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 	}
 	f := &Folder{
 		node: n, name: name, dir: dir, opts: opts, word: opts.CopyWord, unsolved: make(chan struct{}, 1),
-		disk: map[string]string{}, exact: map[string]bool{}, said: map[string]twin{}, awaited: map[string]bool{}, taken: map[string]int64{},
+		disk: map[string]string{}, exact: map[string]bool{}, said: map[string]twin{}, awaited: map[string]bool{}, taken: map[string]int64{}, copies: map[string]bool{},
 		touched: map[string]bool{}, attrsAt: map[string]cachedAttrs{},
 	}
 	if f.word == "" {

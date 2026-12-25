@@ -306,7 +306,7 @@ func TestAttrsAltered(t *testing.T) {
 	a.write("f", "f")
 	a.setAttr("f", tag, "shown")
 	a.mu.Lock()
-	a.hold("f", tag, held{[]byte("true"), true, []byte("shown")})
+	a.hold("f", tag, held{Value: []byte("true"), Has: true, Seen: []byte("shown")})
 	a.mu.Unlock()
 	record := func() string {
 		b, _, err := attrs{a.Folder}.look("f")

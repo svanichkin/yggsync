@@ -33,12 +33,23 @@ func clone(r *os.Root, src *os.File, name string) error {
 
 // systemHolds: the other namespaces are the rights and the protection of this
 // very system.
-func systemHolds(k string) bool { return strings.HasPrefix(k, xattrPrefix+"user.") }
+func systemHolds(k string) bool { return strings.HasPrefix(k, xattrPrefix+"user.") || k == attrPrivate }
 
 func locked(*os.File) bool { return false }
 
-func readAttrs(h *os.File) (map[string][]byte, error) { return xattrs(h) }
+func readAttrs(h *os.File) (map[string][]byte, error) {
+	out, err := xattrs(h)
+	if err == nil && isPrivate(h) {
+		out[attrPrivate] = []byte{}
+	}
+	return out, err
+}
 
-func writeAttr(h *os.File, k string, v []byte) error { return setXattr(h, k, v) }
+func writeAttr(h *os.File, k string, v []byte) error {
+	if k == attrPrivate {
+		return setPrivate(h)
+	}
+	return setXattr(h, k, v)
+}
 
 func removeAttr(h *os.File, k string) error { return removeXattr(h, k) }

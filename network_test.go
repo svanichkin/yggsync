@@ -254,7 +254,10 @@ func TestNodesKey(t *testing.T) {
 	a.put("x", "1")
 	mustMeet(t, a, b)
 	other := keyOf("another").Public().(ed25519.PublicKey)
-	if err := b.learn(a.Address(), other, false); err != nil {
+	k := keyOf("another")
+	r := Record{Key: "x", Version: Version{"A": 1}, By: a.Address(), Signer: other}
+	r.Sig = ed25519.Sign(k, r.change("c").message())
+	if err := b.learnAll(addr(9), keys{a.Address(): {other}}, "c", []Record{r}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if b.signs(a.Address(), other) {

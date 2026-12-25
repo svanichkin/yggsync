@@ -483,9 +483,20 @@ func (s source) asWas(key, old string) error {
 	return nil
 }
 
-func (s source) Put(it yggsync.Item, r io.Reader, old string) (yggsync.Item, error) {
+var _, _ yggsync.Chooser = source{}, flushing{}
+
+// Takes is for yggsync.Chooser: a film from a folder is not to be fetched for
+// nothing.
+func (s source) Takes(it yggsync.Item) error {
 	if it.Size > MaxValue || it.Meta != "" {
-		return yggsync.Item{}, yggsync.ErrRefused
+		return yggsync.ErrRefused
+	}
+	return nil
+}
+
+func (s source) Put(it yggsync.Item, r io.Reader, old string) (yggsync.Item, error) {
+	if err := s.Takes(it); err != nil {
+		return yggsync.Item{}, err
 	}
 	b, err := io.ReadAll(r)
 	if err != nil {

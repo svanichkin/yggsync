@@ -15,6 +15,7 @@ a device keeps a record:
 | `size`, `meta` | bytes; the source's own words, up to 1024 bytes |
 | `modified` | Unix milliseconds |
 | `blocks` | the SHA-256 of each block, one after another, base64 |
+| `private` | a hint, not signed: closed to the other users of its computer |
 | `seq` | where it is in this device's index |
 | `by`, `signer`, `sig` | the address of the device that made it, its Ed25519 public key, the signature |
 
@@ -51,7 +52,7 @@ A frame:
 
 ```
 kind    1 byte    0: JSON-RPC 2.0; 1: bytes asked for
-length  4 bytes   big endian, at most 32 MiB
+length  4 bytes   big endian, at most 8 MiB, of kind 1 at most 1 MiB
 data
 ```
 

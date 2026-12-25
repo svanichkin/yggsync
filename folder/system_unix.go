@@ -73,6 +73,20 @@ func syncAll(r *os.Root) error {
 	return disk.Sync(h)
 }
 
+// isPrivate is whether the file, or folder, is its owner's alone.
+func isPrivate(h *os.File) bool {
+	fi, err := h.Stat()
+	return err == nil && fi.Mode()&0o077 == 0
+}
+
+func setPrivate(h *os.File) error {
+	fi, err := h.Stat()
+	if err != nil {
+		return err
+	}
+	return h.Chmod(fi.Mode() &^ 0o077)
+}
+
 func xattrs(h *os.File) (map[string][]byte, error) {
 	fd := int(h.Fd())
 	out := map[string][]byte{}
