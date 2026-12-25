@@ -274,9 +274,10 @@ And what it does not:
 
 - **A device of yours that turned bad** can change and delete anything, as you
   can on it. Remove it.
-- **Your devices from each other.** Each device you `Add` gets every collection
-  the node shares under a name it shares too. For groups that are not to see
-  each other's data, open a node for each, with its own `Dir` and `Port`.
+- **Your devices from each other.** Each device you `Add` can get every
+  collection the node shares: names keep nothing from it. For groups that are
+  not to see each other's data, open a node for each, with its own `Dir` and
+  `Port`.
 - **A connection of your own.** With `Connect` it is the app that makes sure who
   is on the other side, and that nobody reads on the way. The library checks
   neither.
