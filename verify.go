@@ -13,7 +13,7 @@ import (
 var ErrDamaged = errors.New("yggsync: the item is damaged")
 
 // Verify reads all that is kept here and checks it: each item against its
-// hashes, each record's signature, and the journal. It mends nothing. What
+// hashes, each record's signature, and the journal. It mends nothing (Mend). What
 // was changed and not scanned yet is passed over. nil: all is as it should
 // be; else the errors joined, errors.Is(err, ErrDamaged) of an item.
 func (n *Node) Verify(ctx context.Context) error {
@@ -54,23 +54,5 @@ func (n *Node) verify(c *collection, e *entry) error {
 	if e.Deleted {
 		return nil
 	}
-	same := func() bool {
-		it, err := c.src.Stat(e.Key)
-		return err == nil && it.Stamp == e.Stamp
-	}
-	if !same() {
-		return nil
-	}
-	f, err := c.src.Open(e.Key)
-	if err == nil {
-		defer f.Close()
-		var b []byte
-		if b, err = hashBlocks(sectionOf(f, e.Size), e.Size); err == nil && bytes.Equal(b, e.Blocks) {
-			return nil
-		}
-	}
-	if !same() { // changed as it was read
-		return nil
-	}
-	return errors.Join(ErrDamaged, err)
+	return n.sound(c, e)
 }

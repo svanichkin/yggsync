@@ -5,9 +5,8 @@ offline at any time and change anything meanwhile. No server, no main device:
 any two that meet over [Yggdrasil](https://yggdrasil-network.github.io/) bring
 each other up to date, with what they took from others too.
 
-It is the base alone. What is synced, you say: files, tokens, settings, cards,
-rows of a database. A Syncthing of your own, or the sync inside your app, is
-built on top.
+What is synced, you say. Ready for use are a folder, an app's own store of keys
+and values, and texts edited together; anything else is a small interface away.
 
 - **Any data.** The library sees items: a key, bytes, a version. Where they
   are kept is behind a small interface, `Source`.
@@ -21,8 +20,10 @@ built on top.
   was deleted, are kept for the device longest away.
 - **Your Yggdrasil node, or the computer's.** Give it the node inside your app,
   or give nothing and it uses the Yggdrasil installed on the system.
-- **No dependencies** but Go's standard library, no cgo. It builds for macOS,
-  Linux, Windows, iOS, Android and Plan 9.
+- **Few dependencies.** The core, `kv` and `text` need Go's standard library
+  alone; `folder` adds `golang.org/x/sys` and `golang.org/x/text`. No cgo. It
+  builds for macOS, Linux, Windows, iOS, Android and Plan 9; so far it is
+  tested on macOS.
 
 The API is young (v0) and may change.
 
@@ -33,6 +34,78 @@ go get github.com/svanichkin/yggsync
 ```
 
 Go 1.27 or later.
+
+## Ready stores
+
+| Package | Keeps the same |
+| --- | --- |
+| `folder` | a folder: files, folders, their attributes |
+| `folder/watch` | the same, seeing changes at once (a module of its own, with fsnotify) |
+| `kv` | the keys and values of a store your app has: a table, the keychain, a file |
+| `text` | plain texts that several people edit at once |
+
+**A folder**
+
+```go
+f, err := folder.Share(n, "docs", "/Users/me/Documents", folder.Options{})
+go f.Watch(ctx) // looks through it each minute; watch.Folder(ctx, f) sees at once
+```
+
+What is replaced or deleted is kept for 30 days (`Old`, `Restore`). While its
+disk is not connected the folder is waited for, and nothing is deleted. Texts
+changed in different lines are merged. Symbolic links are not synced. A folder
+is for one program at a time (`ErrInUse`); that is not seen between two
+computers that share a network disk, so sync such a folder from one of them.
+
+**Keys and values**
+
+```go
+s, err := kv.Share(n, "settings", store, kv.Options{}) // store: Get, Set, Delete, Keys
+store.Set("theme", dark)
+s.Changed("theme")
+```
+
+The package keeps no values of its own. Values are up to 1 MiB each and come one by one:
+what must change together is to be one value. A store that is empty when it is
+shared, and was not before, is taken for lost and filled from the others.
+
+**Rows here, files there.** Devices may keep one collection in different ways:
+a folder on one, a database on another. `kv.Form` turns a row into the file and
+back:
+
+```go
+kv.Options{Form: &kv.Form{
+	Name:   func(id string) string { return id + ".md" },
+	Key:    func(name string) string { id, _ := strings.CutSuffix(name, ".md"); return id },
+	Encode: rowToFile,
+	Decode: fileToRow,
+}}
+```
+
+There and back must give the same bytes. A value that does not is not synced
+until it is mended, and is told to `OnError` (`kv.ErrForm`); the rest goes on.
+
+**Texts**
+
+```go
+notes, err := text.Share(n, "notes", store, text.Options{OnNews: func(name string) { … }})
+d, err := notes.Open("shopping")
+d.Edit(0, 0, "milk\n")        // typed here
+for _, e := range d.Take() { … } // typed elsewhere
+```
+
+There are no conflicts: edits made apart come together.
+
+**Conflicts** in `folder` and `kv`. The later version takes the place at once;
+`Options.Conflict` says what becomes of the earlier one:
+
+| | |
+| --- | --- |
+| `Newest` (default) | a folder keeps it among the old versions; in `kv` it is gone |
+| `KeepBoth` | it is put beside, with the date in its name |
+| `Ask` | it waits on every device until one of them answers: `Conflicts`, `Resolve` |
+
+`Resolver` is a function of yours that answers instead of the user.
 
 ## Use
 
@@ -66,6 +139,9 @@ err = n.Serve(ctx)             // or for good: answers, redials, tells of change
 | `History` | the journal: what changed, when, by whom, through whom |
 | `Status` | when each device was last up to date, the one longest away first |
 | `Verify` | check every item, signature and the journal |
+| `Mend` | look for items damaged on the disk, and take them whole from another device |
+| `Copies` | which devices are known to have an item |
+| `Waiting` | the source is not there now (its disk is not connected) |
 | `Trim` | forget old history all devices have (`Serve` does it) |
 
 **History.** `for e, err := range n.History()`: `e.What` is `EventChanged`
@@ -79,7 +155,9 @@ deletion.
 
 **Errors.** `ErrNoYggdrasil` from `Open`: no `Network` given and no Yggdrasil
 on the computer. `ErrDamaged` from `Verify`: an item's bytes are not those that
-were signed.
+were signed. `ErrInUse`: the program runs twice. `ErrLoop`: an item is changed
+back and forth by itself, by a source or another program; its change waits,
+longer each time, and a new one made here goes at once.
 
 **Connections of your own.** `Connect` runs the exchange over any connection
 whose other end you have made sure of; `Session` has `Run`, `Pull`, `Sync` and
@@ -141,6 +219,10 @@ Two things to mind:
   mounted). An item not listed is an item deleted, on every device.
 - Keys come from other devices. A source of files must refuse (`ErrRefused`)
   one that leads out of its folder: `..`, an absolute path, a symbolic link.
+
+`sourcetest.Run` checks a source of yours. A source may also be a `Flusher`
+(waits for the disk once for many items) or a `Stager` (puts large items
+together in place), and may answer `ErrAway` and `ErrIgnored`.
 
 A small source in memory is in [`yggtest/ygg_test.go`](yggtest/ygg_test.go).
 
@@ -217,6 +299,10 @@ index; in each of 450 runs all must end up the same. The module
 [`yggtest`](yggtest) tries the library over real Yggdrasil nodes;
 `YGGSYNC_SYSTEM=1 go test ./...` there adds the Yggdrasil installed on the
 computer.
+
+[`cases`](cases) goes through the cases of use one by one, over folders,
+databases and one with the other: lost connections, lost and restored data,
+renames, conflicts, a journal tampered with.
 
 ## License
 

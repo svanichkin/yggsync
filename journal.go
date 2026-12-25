@@ -13,8 +13,12 @@ import (
 	"io/fs"
 	"iter"
 	"os"
+	"path/filepath"
+	"slices"
 	"sync"
 	"time"
+
+	"github.com/svanichkin/yggsync/internal/disk"
 )
 
 // What an Event tells of.
@@ -45,14 +49,15 @@ type Event struct {
 // could write its whole journal anew; the changes other devices signed it
 // could not.
 type journal struct {
-	mu    sync.Mutex
-	path  string
-	key   ed25519.PrivateKey
-	f     *os.File
-	n     uint64
-	last  string // the hash of the last entry
-	dirty bool
-	seqs  map[string]uint64 // by collection, the last one there was at the opening
+	mu     sync.Mutex
+	path   string
+	key    ed25519.PrivateKey
+	f      *os.File
+	n      uint64
+	last   string     // the hash of the last entry
+	hashes [][32]byte // of the entries there are, up to the last
+	dirty  bool
+	seqs   map[string]uint64 // by collection, the last one there is
 }
 
 type journalLine struct {
@@ -80,20 +85,26 @@ func openJournal(path string, key ed25519.PrivateKey) (j *journal, damage, err e
 			return nil, nil, err
 		}
 	}
-	for e, err := range readEvents(bytes.NewReader(data), key.Public().(ed25519.PublicKey)) {
+	// Each entry has the hash of the one before: the signature of the last one
+	// is of them all. (History looks at each.)
+	for e, err := range readEvents(bytes.NewReader(data), key.Public().(ed25519.PublicKey), false) {
 		if err != nil {
 			aside := fmt.Sprintf("%s.damaged-%d", path, time.Now().UnixMilli())
 			if err := os.Rename(path, aside); err != nil {
 				return nil, nil, err
 			}
 			damage = fmt.Errorf("the journal is damaged, put aside as %s: %w", aside, err)
-			j.n, j.last = 0, ""
+			j.n, j.last, j.hashes = 0, "", nil
+			clear(j.seqs)
 			break
 		}
 		j.n, j.last = e.N, e.hash
+		j.hashes = append(j.hashes, rawHash(e.hash))
 		j.seqs[e.Change.Collection] = max(j.seqs[e.Change.Collection], e.Seq)
 	}
-	j.f, err = os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600)
+	if j.f, err = os.OpenFile(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, 0o600); err == nil && len(data) == 0 {
+		disk.SyncDir(filepath.Dir(path))
+	}
 	return j, damage, err
 }
 
@@ -103,8 +114,14 @@ type readEvent struct {
 	line []byte
 }
 
-// readEvents checks each entry as it goes.
-func readEvents(r io.Reader, key ed25519.PublicKey) iter.Seq2[readEvent, error] {
+func rawHash(s string) (h [32]byte) {
+	_, _ = hex.Decode(h[:], []byte(s)) // of our own making
+	return h
+}
+
+// readEvents checks each entry as it goes; not each: that they follow one
+// another, and the signature of the last.
+func readEvents(r io.Reader, key ed25519.PublicKey, each bool) iter.Seq2[readEvent, error] {
 	return func(yield func(readEvent, error) bool) {
 		var was *readEvent
 		for b := bufio.NewReader(r); ; {
@@ -112,6 +129,8 @@ func readEvents(r io.Reader, key ed25519.PublicKey) iter.Seq2[readEvent, error] 
 			if err == io.EOF && len(text) == 0 {
 				return
 			}
+			_, end := b.Peek(1)
+			signed := each || end != nil
 			var l journalLine
 			e := readEvent{line: text}
 			if err == nil {
@@ -122,12 +141,12 @@ func readEvents(r io.Reader, key ed25519.PublicKey) iter.Seq2[readEvent, error] 
 			}
 			switch {
 			case err != nil:
-			case !ed25519.Verify(key, l.Event, l.Sig):
+			case signed && !ed25519.Verify(key, l.Event, l.Sig):
 				err = fmt.Errorf("entry %d is not signed by this device", e.N)
 			case was != nil && (e.N != was.N+1 || e.Prev != was.hash):
 				err = fmt.Errorf("entry %d does not follow entry %d", e.N, was.N)
 			default:
-				if !e.Change.signed() {
+				if signed && !e.Change.signed() {
 					err = fmt.Errorf("entry %d has a change not signed", e.N)
 				}
 			}
@@ -168,7 +187,15 @@ func (j *journal) add(e Event) error {
 		return err
 	}
 	j.n, j.last, j.dirty = e.N, hashOf(b), true
+	j.hashes = append(j.hashes, rawHash(j.last))
+	j.seqs[e.Change.Collection] = max(j.seqs[e.Change.Collection], e.Seq)
 	return nil
+}
+
+func (j *journal) seq(collection string) uint64 {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.seqs[collection]
 }
 
 func (j *journal) flush() error {
@@ -177,7 +204,7 @@ func (j *journal) flush() error {
 	if !j.dirty || j.f == nil {
 		return nil
 	}
-	if err := syncFile(j.f); err != nil {
+	if err := disk.Sync(j.f); err != nil {
 		return err
 	}
 	j.dirty = false
@@ -205,7 +232,7 @@ func (j *journal) events() iter.Seq2[readEvent, error] {
 			yield(readEvent{}, err)
 			return
 		}
-		readEvents(bytes.NewReader(data), j.key.Public().(ed25519.PublicKey))(yield)
+		readEvents(bytes.NewReader(data), j.key.Public().(ed25519.PublicKey), true)(yield)
 	}
 }
 
@@ -218,8 +245,8 @@ func (j *journal) trim(done func(*Event) bool) error {
 	if err != nil {
 		return err
 	}
-	cut := 0
-	for e, err := range readEvents(bytes.NewReader(data), j.key.Public().(ed25519.PublicKey)) {
+	cut, entries := 0, 0
+	for e, err := range readEvents(bytes.NewReader(data), j.key.Public().(ed25519.PublicKey), false) {
 		if err != nil {
 			return err
 		}
@@ -227,13 +254,16 @@ func (j *journal) trim(done func(*Event) bool) error {
 			break
 		}
 		cut += len(e.line)
+		entries++
 	}
 	if cut == 0 || j.f == nil {
 		return nil
 	}
 	j.f.Close()
 	j.f = nil
-	err = writeFile(j.path, data[cut:])
+	if err = disk.Write(j.path, data[cut:]); err == nil {
+		j.hashes = slices.Clone(j.hashes[entries:])
+	}
 	f, err2 := os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err2 == nil {
 		j.f = f
@@ -295,6 +325,9 @@ func (n *Node) forgetLocked(c *collection, seq uint64, before int64) error {
 	}
 	if !gone {
 		return nil
+	}
+	if err := c.idx.flush(); err != nil { // the items first
+		return err
 	}
 	return c.idx.rewrite()
 }

@@ -100,10 +100,17 @@ func checkItem(it Item) error {
 }
 
 // rank orders the sides of a conflict, the same on every device: the higher
-// one wins. What was changed wins over what was deleted, then the later one.
+// one wins. What was changed wins over what was deleted, then what is known to
+// have been changed over what was only found, then the later one.
 func rank(a, b *Record) int {
 	if a.Deleted != b.Deleted {
 		if a.Deleted {
+			return -1
+		}
+		return 1
+	}
+	if f := a.Version.justFound(); f != b.Version.justFound() {
+		if f {
 			return -1
 		}
 		return 1

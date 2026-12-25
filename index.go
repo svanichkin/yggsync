@@ -15,6 +15,8 @@ import (
 	"slices"
 	"sort"
 	"time"
+
+	"github.com/svanichkin/yggsync/internal/disk"
 )
 
 // entry is a record as this device keeps it.
@@ -22,7 +24,10 @@ type entry struct {
 	Record
 	Stamp string `json:"stamp,omitempty"`
 	Own   bool   `json:"own,omitempty"` // changed here, not taken from another device
-	Past  []past `json:"past,omitempty"`
+	// Ignored: a rule of the source's keeps it out for now (ErrIgnored): the
+	// others are not told of it.
+	Ignored bool   `json:"ignored,omitempty"`
+	Past    []past `json:"past,omitempty"`
 	// Marked is when this device came to it, Unix milliseconds.
 	Marked int64 `json:"marked,omitempty"`
 
@@ -45,13 +50,29 @@ type cursor struct {
 // line is one line of the index's file: one of its fields.
 type line struct {
 	Epoch  string  `json:"epoch,omitempty"`
-	Seq    uint64  `json:"seq,omitempty"`  // with Epoch: those up to it were given out
+	Seq    uint64  `json:"seq,omitempty"`    // with Epoch: those up to it were given out
+	Writer string  `json:"writer,omitempty"` // with Epoch
+	Looked bool    `json:"looked,omitempty"`
 	Seen   *Seen   `json:"seen,omitempty"` // with Peer: whose it is
 	Shown  uint64  `json:"shown,omitempty"`
 	Peer   string  `json:"peer,omitempty"`
 	Cursor *cursor `json:"cursor,omitempty"`
 	Entry  *entry  `json:"entry,omitempty"`
+	Drop   string  `json:"drop,omitempty"` // the key of an entry there is no more
+	Lack   *lack   `json:"lack,omitempty"`
 }
+
+// lack is of an item the others have and this device does not keep.
+type lack struct {
+	Key string `json:"key"`
+	Why string `json:"why,omitempty"` // "": it does by now
+}
+
+const (
+	lackIgnored = "ignored"
+	lackRefused = "refused"
+	lackDamaged = "damaged" // to be taken again (Mend)
+)
 
 type place struct {
 	seq uint64
@@ -73,6 +94,8 @@ type index struct {
 	dirty   bool
 	failed  error // a write that failed: the file is not to be trusted on
 	epoch   string
+	writer  string // this device in the versions it gives
+	looked  bool   // the source was looked through since the epoch began
 	seq     uint64
 	shown   uint64 // the last seq another device was told of
 	entries map[string]*entry
@@ -80,10 +103,22 @@ type index struct {
 	cursors map[string]cursor
 	seen    map[string]Seen // by device, this one too
 	fresh   bool            // the epoch began with this opening
+	lacks   map[string]string
+	first   map[string]string // the hash of an item's first block: the last such item's key
+
+	// before, if set, is to be done before what was added goes to the file,
+	// which is kept in buf until then (Flusher).
+	before func() error
+	buf    []byte
+	held   int       // lines in buf
+	oldest time.Time // when the first of them was added
+	closed bool
+	anew   int    // times readAnew was called
+	said   uint64 // when this device made a statement the index has no more
 }
 
 func openIndex(path, self string) (*index, error) {
-	x := &index{path: path, self: self, entries: map[string]*entry{}, cursors: map[string]cursor{}, seen: map[string]Seen{}}
+	x := &index{path: path, self: self, entries: map[string]*entry{}, cursors: map[string]cursor{}, seen: map[string]Seen{}, lacks: map[string]string{}, first: map[string]string{}}
 	data, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
@@ -104,38 +139,65 @@ func openIndex(path, self string) (*index, error) {
 		case l.Entry != nil:
 			x.entries[l.Entry.Key] = l.Entry
 			x.seq = max(x.seq, l.Entry.Seq)
+		case l.Drop != "":
+			delete(x.entries, l.Drop)
+		case l.Lack != nil:
+			if x.lacks[l.Lack.Key] = l.Lack.Why; l.Lack.Why == "" {
+				delete(x.lacks, l.Lack.Key)
+			}
 		case l.Cursor != nil:
 			x.cursors[l.Peer] = *l.Cursor
 		case l.Seen != nil:
 			x.seen[l.Peer] = *l.Seen
+		case l.Looked:
+			x.looked = true
 		case l.Shown != 0:
 			x.shown = l.Shown
 		case l.Epoch != "":
 			x.epoch = l.Epoch
+			// One with none is of v0.0.2.
+			x.writer, x.looked = cmp.Or(l.Writer, self), l.Writer == ""
 			x.seq = max(x.seq, l.Seq)
 		}
 	}
 	for k, e := range x.entries {
 		x.order = append(x.order, place{e.Seq, k})
+		if len(e.Blocks) > 0 {
+			x.first[string(e.block(0))] = k
+		}
 	}
 	slices.SortFunc(x.order, func(a, b place) int { return cmp.Compare(a.seq, b.seq) })
 	if !whole || x.epoch == "" {
 		x.fresh = true
-		x.epoch, x.shown = fmt.Sprintf("%013d-%s", time.Now().UnixMilli(), rand.Text()[:10]), 0
+		x.begin()
 		// What was lost is to be read from the others again; and what this
 		// device said it has, it may have no more, nor pass on.
 		clear(x.cursors)
 		clear(x.seen)
+		clear(x.lacks)
 		return x, x.rewrite()
 	}
 	x.f, err = os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
 	return x, err
 }
 
+// begin has the index be another one to the others: they read it from its
+// start.
+func (x *index) begin() {
+	id := rand.Text()[:10]
+	x.epoch, x.shown = fmt.Sprintf("%013d-%s", time.Now().UnixMilli(), id), 0
+	x.writer, x.looked = x.self+"/"+id, false
+}
+
 func (x *index) close() error {
+	if x.closed {
+		return nil
+	}
 	err := x.flush()
+	x.closed = true
 	if x.f != nil {
 		err = errors.Join(err, x.f.Close())
+		x.f = nil
 	}
 	return err
 }
@@ -149,7 +211,14 @@ func (x *index) rewrite() error {
 		_ = enc.Encode(l) // strings and numbers: no error
 		n++
 	}
-	put(line{Epoch: x.epoch, Seq: x.seq})
+	first := line{Epoch: x.epoch, Seq: x.seq}
+	if x.writer != x.self {
+		first.Writer = x.writer
+	}
+	put(first)
+	if x.looked && first.Writer != "" {
+		put(line{Looked: true})
+	}
 	if x.shown != 0 {
 		put(line{Shown: x.shown})
 	}
@@ -161,6 +230,9 @@ func (x *index) rewrite() error {
 		s := x.seen[p]
 		put(line{Peer: p, Seen: &s})
 	}
+	for _, k := range slices.Sorted(maps.Keys(x.lacks)) {
+		put(line{Lack: &lack{k, x.lacks[k]}})
+	}
 	x.order = slices.DeleteFunc(x.order, func(p place) bool { return !x.current(p) })
 	for _, p := range x.order {
 		put(line{Entry: x.entries[p.key]})
@@ -169,33 +241,16 @@ func (x *index) rewrite() error {
 		x.f.Close()
 		x.f = nil
 	}
-	err := writeFile(x.path, b.Bytes())
+	err := disk.Write(x.path, b.Bytes())
 	if err == nil {
 		x.f, err = os.OpenFile(x.path, os.O_WRONLY|os.O_APPEND, 0o600)
 	}
 	x.failed = err
 	if err == nil {
 		x.lines, x.dirty = n, false
+		x.buf, x.held = nil, 0
 	}
 	return err
-}
-
-// syncFile waits for the file to be on the disk (the simulations do without).
-var syncFile = (*os.File).Sync
-
-// writeFile replaces the file whole, on the disk when it returns.
-func writeFile(path string, data []byte) error {
-	tmp := path + ".new"
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(data)
-	if err := errors.Join(err, syncFile(f), f.Close()); err != nil {
-		os.Remove(tmp)
-		return err
-	}
-	return os.Rename(tmp, path)
 }
 
 // add writes a line. Memory has it anyway: what the file did not take, flush
@@ -205,7 +260,17 @@ func (x *index) add(l line) {
 		return
 	}
 	b, err := json.Marshal(l)
-	if err == nil {
+	switch {
+	case err != nil:
+	case x.closed:
+		return
+	case x.before != nil:
+		if x.held == 0 {
+			x.oldest = time.Now()
+		}
+		x.buf = append(append(x.buf, b...), '\n')
+		x.held++
+	default:
 		_, err = x.f.Write(append(b, '\n'))
 	}
 	if err != nil {
@@ -216,19 +281,41 @@ func (x *index) add(l line) {
 	x.lines++
 }
 
-// flush puts what was added on the disk.
+var errClosed = errors.New("yggsync: the collection is closed")
+
+// due reports whether what is held back is to be flushed by now: much, or
+// for long. Killed meanwhile, the device takes it for changes of its own.
+func (x *index) due() bool {
+	return x.held >= 500 || x.held > 0 && time.Since(x.oldest) > time.Second
+}
+
+// flush puts what was added on the disk, and the items it is of before it.
 func (x *index) flush() error {
+	if x.closed {
+		return errClosed
+	}
+	if x.failed == nil && !x.dirty {
+		return nil
+	}
+	if x.before != nil {
+		if err := x.before(); err != nil {
+			return err
+		}
+	}
 	if x.failed != nil {
 		// Memory has all that is true: a file written anew mends it.
 		return x.rewrite()
 	}
-	if !x.dirty {
-		return nil
-	}
 	if x.lines > 1000+3*(len(x.entries)+len(x.cursors)+len(x.seen)) {
 		return x.rewrite()
 	}
-	if err := syncFile(x.f); err != nil {
+	if len(x.buf) > 0 {
+		if _, err := x.f.Write(x.buf); err != nil {
+			return x.rewrite()
+		}
+		x.buf, x.held = x.buf[:0], 0
+	}
+	if err := disk.Sync(x.f); err != nil {
 		return err
 	}
 	x.dirty = false
@@ -242,8 +329,42 @@ func (x *index) set(e entry, told bool) {
 		e.Seq = x.seq
 		x.order = append(x.order, place{e.Seq, e.Key})
 	}
+	if was := x.entries[e.Key]; was != nil && len(was.Blocks) > 0 && x.first[string(was.block(0))] == e.Key {
+		delete(x.first, string(was.block(0)))
+	}
+	if len(e.Blocks) > 0 {
+		x.first[string(e.block(0))] = e.Key
+	}
 	x.entries[e.Key] = &e
 	x.add(line{Entry: &e})
+	if !e.Ignored {
+		x.lack(e.Key, "")
+	}
+}
+
+// drop forgets a key, as if it had never been.
+func (x *index) drop(key string) {
+	delete(x.entries, key)
+	x.add(line{Drop: key})
+}
+
+// lack notes that this device does not keep an item ("": it does).
+func (x *index) lack(key, why string) {
+	if x.lacks[key] == why {
+		return
+	}
+	if x.lacks[key] = why; why == "" {
+		delete(x.lacks, key)
+	}
+	x.add(line{Lack: &lack{key, why}})
+}
+
+// readAnew has all the others' indexes read from their start.
+func (x *index) readAnew() {
+	x.anew++
+	for p := range x.cursors {
+		x.setCursor(p, cursor{})
+	}
 }
 
 func (x *index) setCursor(peer string, c cursor) {
@@ -280,7 +401,7 @@ func (x *index) had(devices ...string) uint64 {
 // top is the seq of the last record there is.
 func (x *index) top() uint64 {
 	for _, p := range slices.Backward(x.order) {
-		if x.current(p) {
+		if x.current(p) && !x.entries[p.key].Ignored {
 			return p.seq
 		}
 	}
@@ -297,6 +418,9 @@ func (x *index) since(after uint64, size int) (out []Record, last uint64, more b
 			continue
 		}
 		e := x.entries[p.key]
+		if e.Ignored {
+			continue
+		}
 		size -= 300 + len(e.Key)*6 + len(e.Meta)*6 + len(e.Blocks)*4/3 + 250 + 80*len(e.Version)
 		if size < 0 && len(out) > 0 {
 			return out, last, true

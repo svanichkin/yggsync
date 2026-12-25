@@ -1,6 +1,8 @@
 package yggsync
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"os"
@@ -9,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/svanichkin/yggsync/internal/disk"
 )
 
 const (
@@ -63,7 +67,10 @@ func (n *Node) keepPast(c *collection, e *entry, from Content) {
 		return
 	}
 	if b, err := readAll(from, e.Size); err == nil {
-		_ = writeFile(p, b)
+		// Its hash goes before it: so there is no wait for the disk here, for
+		// each item, and what the power cut short is no base.
+		h := sha256.Sum256(b)
+		_ = disk.WriteSoft(p, append(h[:], b...))
 	}
 }
 
@@ -72,7 +79,11 @@ func (n *Node) baseOf(c *collection, l *entry, theirs Version) []byte {
 	for _, p := range slices.Backward(l.Past) {
 		if o := p.Version.compare(theirs); o == older || o == equal {
 			b, err := os.ReadFile(n.basePath(c, l.Key, p.ID))
-			if err != nil {
+			if err != nil || len(b) < sha256.Size {
+				return nil
+			}
+			h, b := b[:sha256.Size], b[sha256.Size:]
+			if got := sha256.Sum256(b); !bytes.Equal(got[:], h) {
 				return nil
 			}
 			return b
@@ -84,11 +95,15 @@ func (n *Node) baseOf(c *collection, l *entry, theirs Version) []byte {
 // conflictKey is where the side that lost goes: the same key on every
 // device that settles the conflict.
 func conflictKey(r *Record) string {
-	dir, name := path.Split(r.Key)
+	return beside(r.Key, ".conflict-"+time.UnixMilli(r.Modified).UTC().Format("20060102-150405")+"-"+r.id()[:8])
+}
+
+// beside is the key with more put before its extension.
+func beside(key, more string) string {
+	dir, name := path.Split(key)
 	ext := path.Ext(name)
 	if ext == name { // ".profile"
 		ext = ""
 	}
-	return dir + strings.TrimSuffix(name, ext) + ".conflict-" +
-		time.UnixMilli(r.Modified).UTC().Format("20060102-150405") + "-" + r.id()[:8] + ext
+	return dir + strings.TrimSuffix(name, ext) + more + ext
 }

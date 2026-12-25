@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"crypto/ed25519"
 	"encoding/binary"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -30,6 +31,12 @@ type Seen struct {
 	Hash   string `json:"hash"`
 	Signer []byte `json:"signer"`
 	Sig    []byte `json:"sig"`
+	// Without is what of all that it does not keep: a name its system does
+	// not allow, a rule. More: that is not the whole list. Full signs them
+	// together with the rest; a device of v0.0.2 gives none, and it is not known.
+	Without []string `json:"without,omitempty"`
+	More    bool     `json:"more,omitempty"`
+	Full    []byte   `json:"full,omitempty"`
 }
 
 const maxSeen = 256 // statements taken at once, and devices in one
@@ -55,10 +62,38 @@ func (s *Seen) message() []byte {
 	return b
 }
 
+func (s *Seen) fullMessage() []byte {
+	b := append([]byte("yggsync seen, without 1\n"), s.message()...)
+	for _, k := range s.Without {
+		b = append(binary.BigEndian.AppendUint32(b, uint32(len(k))), k...)
+	}
+	if s.More {
+		b = append(b, "more"...)
+	}
+	return b
+}
+
+const maxWithout = 64 << 10 // of keys in a statement, together
+
+// without is the list for a statement of ours.
+func (c *collection) without() (keys []string, more bool) {
+	size := 0
+	for _, k := range slices.Sorted(maps.Keys(c.idx.lacks)) {
+		if size += len(k) + 4; size > maxWithout {
+			return keys, true
+		}
+		keys = append(keys, k)
+	}
+	return keys, false
+}
+
 func (s *Seen) check(n *Node, collection string) error {
 	if s.Collection != collection || len(s.Has) > maxSeen || len(s.Signer) != ed25519.PublicKeySize ||
 		!ed25519.Verify(s.Signer, s.message(), s.Sig) || !n.signs(s.Device, s.Signer) {
 		return errors.New("a statement not signed by its device")
+	}
+	if s.Full == nil || !ed25519.Verify(s.Signer, s.fullMessage(), s.Full) {
+		s.Without, s.More, s.Full = nil, false, nil
 	}
 	return nil
 }
@@ -89,6 +124,10 @@ func (n *Node) hearLocked(c *collection, all []Seen) {
 // must still have the entry it names. Only one that knows more than we do is
 // looked into: the journal is read for it (Share looks into our last own).
 func (n *Node) remindedLocked(c *collection, s *Seen) {
+	if own := c.idx.seen[n.address]; own.At > 0 && s.At > max(own.At, c.idx.said) {
+		c.idx.said = s.At
+		n.restoredLocked(c)
+	}
 	if own := c.idx.seen[n.address]; s.At <= own.At && s.Entry <= own.Entry || s.Entry == 0 || c.reminded {
 		return
 	}
@@ -97,6 +136,18 @@ func (n *Node) remindedLocked(c *collection, s *Seen) {
 		n.failed(c, "", err)
 	}
 }
+
+// restoredLocked is of an index that is an old one, from a backup, as the
+// others show: they have read past its end, and would not see what comes there
+// now; and what is changed here is not on top of what was changed since.
+func (n *Node) restoredLocked(c *collection) {
+	c.idx.begin()
+	c.idx.looked = true                              // its entries are known, if old
+	c.idx.failed = cmp.Or(c.idx.failed, errRestored) // written anew by the flush
+	n.tell(c)
+}
+
+var errRestored = errors.New("yggsync: the index is an old one")
 
 const sayAgain = uint64(time.Minute / time.Millisecond) // with nothing new but the time
 
@@ -112,6 +163,9 @@ func (n *Node) sawLocked(c *collection, peer string, at cursor, theirs []Seen) e
 		if s.Device != peer || s.check(n, c.name) != nil {
 			continue
 		}
+		if len(s.Without) > 0 {
+			continue // something did not come through it, and may be here still
+		}
 		for d, p := range s.Has {
 			// Epochs sort by when they began.
 			if was := has[d]; d != n.address && n.ours(d) &&
@@ -122,15 +176,16 @@ func (n *Node) sawLocked(c *collection, peer string, at cursor, theirs []Seen) e
 	}
 	has[peer] = at
 	now := uint64(max(n.now().UnixMilli(), 0))
-	if maps.Equal(has, own.Has) && now < own.At+sayAgain {
+	without, more := c.without()
+	if maps.Equal(has, own.Has) && slices.Equal(without, own.Without) && more == own.More && own.Full != nil && now < own.At+sayAgain {
 		return nil
 	}
-	s := Seen{Collection: c.name, Device: n.address, At: max(own.At+1, now), Has: has, Signer: n.public()}
+	s := Seen{Collection: c.name, Device: n.address, At: max(own.At+1, c.idx.said+1, now), Has: has, Signer: n.public(), Without: without, More: more}
 	var err error
 	if s.Entry, s.Hash, err = n.journal.end(); err != nil {
 		return err
 	}
-	s.Sig = ed25519.Sign(n.key, s.message())
+	s.Sig, s.Full = ed25519.Sign(n.key, s.message()), ed25519.Sign(n.key, s.fullMessage())
 	c.idx.setSeen(n.address, s)
 	return nil
 }
@@ -170,6 +225,30 @@ func (n *Node) Status(name string) []Status {
 	return out
 }
 
+// Copies are the other devices known to have the item as it is here: they
+// have it on their disk, and said so. One that is not in it may have it too: it
+// was not met since, or is of v0.0.2, that does not say what it could not keep.
+func (n *Node) Copies(name, key string) []string {
+	c := n.collection(name)
+	if c == nil {
+		return nil
+	}
+	devices := n.Devices()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.idx.entries[key]
+	if e == nil || e.Deleted || e.Ignored {
+		return nil
+	}
+	var out []string
+	for _, d := range devices {
+		if s := c.idx.seen[d]; s.Full != nil && !s.More && !slices.Contains(s.Without, key) && c.idx.had(d) >= e.Seq {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 // end is the journal's last entry, on the disk.
 func (j *journal) end() (n uint64, hash string, err error) {
 	err = j.flush()
@@ -180,17 +259,14 @@ func (j *journal) end() (n uint64, hash string, err error) {
 
 // has is nil when the journal has that entry, or has trimmed it since.
 func (j *journal) has(n uint64, hash string) error {
-	for e, err := range j.events() {
-		switch {
-		case err != nil:
-			return err
-		case e.N > n:
-			return nil
-		case e.N == n && e.hash == hash:
-			return nil
-		case e.N == n:
-			return fmt.Errorf("the journal was written anew: entry %d is not the one other devices remember", n)
-		}
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	first := j.n + 1 - uint64(len(j.hashes))
+	switch {
+	case n > j.n:
+		return fmt.Errorf("the journal was cut short: other devices remember entry %d", n)
+	case n >= first && hex.EncodeToString(j.hashes[n-first][:]) != hash:
+		return fmt.Errorf("the journal was written anew: entry %d is not the one other devices remember", n)
 	}
-	return fmt.Errorf("the journal was cut short: other devices remember entry %d", n)
+	return nil
 }

@@ -10,7 +10,7 @@ a device keeps a record:
 | Field | |
 | --- | --- |
 | `key` | its name, up to 4096 bytes |
-| `version` | for each device, the number of its last change: `{"201:…": 1798197600000}` |
+| `version` | for each writer, the number of its last change: `{"201:…/K3VQ7M2XNA": 1798197600000}` |
 | `deleted` | it was deleted: the record stays as a mark |
 | `size`, `meta` | bytes; the source's own words, up to 1024 bytes |
 | `modified` | Unix milliseconds |
@@ -30,11 +30,16 @@ Two that each have something the other lacks were changed apart:
 - the same content: the versions are joined, nothing else;
 - otherwise the item is settled, and the device that settles it adds a change
   of its own to the joined version: so one version never means two contents;
-- with a merge function, of two devices that meet the one with the lower
-  address merges and the other takes the result. Were both to, each from a
-  base of its own, they could go on merging each other's results for ever.
+- of two devices that meet, the one with the lower address settles the item and
+  the other takes the result, giving its own record a new `seq` to be read again.
 
-A device's number for a key is the clock's milliseconds, or one more than the
+A writer is a device with one index: `address/name`, the name made with the
+index. A device that lost its index is another writer, so old data put back is
+in conflict with its later changes, not on top of them. A name that ends in `?`
+is of what a first scan found, of an unknown time: in a conflict a known change
+wins over it.
+
+A writer's number for a key is the clock's milliseconds, or one more than the
 last where the clock is behind.
 
 ## Connection
@@ -83,7 +88,7 @@ After it, `changed` tells of news and the other pulls again.
 
 ## Statements
 
-`{collection, device, at, has, entry, hash, signer, sig}`: when the device last
+`{collection, device, at, has, entry, hash, signer, sig, without, more, full}`: when the device last
 took all another had, by its clock; how much of each device's index it has (an
 epoch and a number, by address); and the last entry of its journal.
 
@@ -92,13 +97,20 @@ have of the others'. Every device passes on the latest statement of each. One
 may forget its records up to the lowest number the statements of all the
 devices give for its index.
 
+`without` has the keys the device does not keep (a rule, a name its system does
+not allow), `more` that the list is cut at 64 KiB. `full` signs them:
+`yggsync seen, without 1\n`, the bytes `sig` signs, each key, and `more` if set.
+
+A device that learns from the others that its index is an old one, from a
+backup, begins a new epoch and is a new writer.
+
 ## Signatures
 
 Ed25519. Strings go with their length before them (4 bytes), numbers are 8
 bytes, all big endian.
 
 - A change: `yggsync change 1\n`, by, collection, key, the number of the
-  version's devices (4 bytes), each address (sorted) and number, the content's
+  version's writers (4 bytes), each writer (sorted) and number, the content's
   id or `deleted`, modified.
 - A statement: `yggsync seen 1\n`, device, collection, at, the number of
   devices, each address (sorted), epoch and number, entry, hash.
@@ -117,4 +129,5 @@ In `Config.Dir`, readable by the user alone:
 | `index/` | a file for each collection: lines of JSON, only added to, now and then written anew |
 | `journal.jsonl` | the history: `{"event": …, "sig": …}`; an event has the SHA-256 of the one before |
 | `base/` | contents to merge from, only with a merge function |
+| `lock` | held while the node is open |
 | `tmp/` | downloads not finished, dropped after 7 days |

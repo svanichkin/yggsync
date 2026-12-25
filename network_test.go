@@ -165,6 +165,13 @@ func TestSync(t *testing.T) {
 	a, b, away := w.device(t, 1), w.device(t, 2), w.device(t, 3)
 	together(a, b, away)
 	serve(t, b)
+	eventually(t, "b listens", func() bool {
+		c, err := webNode{w, a.Address()}.DialTCP(b.Address(), Port)
+		if err == nil {
+			c.Close()
+		}
+		return err == nil
+	})
 	a.put("x", "1")
 	b.put("y", "2")
 	err := a.Sync(t.Context())

@@ -11,11 +11,15 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+
+	"github.com/svanichkin/yggsync/internal/disk"
 )
 
 const (
 	itemsAtOnce  = 32
 	blocksAtOnce = 8 // of one item
+
+	memMax = 1 << 20 // the longest item fetched in memory
 )
 
 // errAgain: something changed at the peer as it was read, nothing else is
@@ -25,7 +29,7 @@ var errAgain = errors.New("yggsync: the peer is changing")
 func (s *Session) pull(ctx context.Context, c *collection) error {
 	c.mu.Lock()
 	at := c.idx.cursors[s.peer]
-	before := c.idx.seq
+	before, anew := c.idx.seq, c.idx.anew
 	c.mu.Unlock()
 	var failures []error
 	var pageErr error
@@ -33,6 +37,9 @@ func (s *Session) pull(ctx context.Context, c *collection) error {
 	for {
 		var p indexPage
 		if pageErr = s.rpc.ask(ctx, "index", indexAsk{c.name, at.Epoch, at.After}, &p); pageErr != nil {
+			if e, ok := errors.AsType[*rpcError](pageErr); ok && e.Code == codeGone {
+				pageErr = nil // its source went away since the hello
+			}
 			break
 		}
 		if p.More && p.Epoch == at.Epoch && p.Last <= at.After {
@@ -49,7 +56,9 @@ func (s *Session) pull(ctx context.Context, c *collection) error {
 		if len(failures) == 0 && !again { // else it is all read again, up to here
 			c.mu.Lock()
 			err := s.node.journal.flush()
-			if err == nil {
+			if c.idx.anew != anew { // from the start again (readAnew)
+				again = true
+			} else if err == nil {
 				c.idx.setCursor(s.peer, at)
 				err = c.idx.flush()
 			}
@@ -65,7 +74,7 @@ func (s *Session) pull(ctx context.Context, c *collection) error {
 			c.mu.Lock()
 			s.node.hearLocked(c, p.Seen)
 			var err error
-			if len(failures) == 0 && !again { // all of it is here
+			if len(failures) == 0 && !again && c.idx.anew == anew { // all of it is here
 				err = s.node.sawLocked(c, s.peer, at, p.Seen)
 			}
 			tell := seenMsg{Collection: c.name, Seen: c.seenLocked()}
@@ -81,7 +90,12 @@ func (s *Session) pull(ctx context.Context, c *collection) error {
 		break
 	}
 	c.mu.Lock()
-	err := errors.Join(s.node.journal.flush(), c.idx.flush())
+	var err error
+	if c.closed {
+		err = errClosed
+	} else {
+		err = errors.Join(s.node.journal.flush(), c.idx.flush())
+	}
 	news := c.idx.seq != before
 	c.mu.Unlock()
 	if news {
@@ -93,17 +107,45 @@ func (s *Session) pull(ctx context.Context, c *collection) error {
 	return errors.Join(append(failures, pageErr, err)...)
 }
 
+// takeAll takes a page's records: those deleted last, for what was given
+// another name to be found here; then once more those that failed, which may
+// have been in the way (a folder where a file is to be).
 func (s *Session) takeAll(ctx context.Context, c *collection, rs []Record) (failures []error, again bool) {
+	var there, gone []*Record
+	for i := range rs {
+		if rs[i].Deleted {
+			gone = append(gone, &rs[i])
+		} else {
+			there = append(there, &rs[i])
+		}
+	}
+	if len(gone) == 0 {
+		_, failures, again = s.takeSome(ctx, c, there, false)
+		return failures, again
+	}
+	retry, _, again := s.takeSome(ctx, c, there, true)
+	_, failures, more := s.takeSome(ctx, c, gone, false)
+	_, failed, once := s.takeSome(ctx, c, retry, false)
+	return append(failures, failed...), again || more || once
+}
+
+func (s *Session) takeSome(ctx context.Context, c *collection, rs []*Record, quiet bool) (failed []*Record, failures []error, again bool) {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 	slots := make(chan struct{}, itemsAtOnce)
-	for i := range rs {
+	for _, r := range rs {
 		slots <- struct{}{}
 		wg.Go(func() {
 			defer func() { <-slots }()
 			err := ctx.Err()
+			if err == nil && c.away.Load() {
+				err = ErrAway
+			}
 			if err == nil {
-				err = s.take(ctx, c, &rs[i])
+				err = s.take(ctx, c, r)
+			}
+			if err == nil {
+				err = s.node.flushDue(c)
 			}
 			if err == nil {
 				return
@@ -114,17 +156,45 @@ func (s *Session) takeAll(ctx context.Context, c *collection, rs []Record) (fail
 				mu.Unlock()
 				return
 			}
-			s.node.failed(c, rs[i].Key, err)
-			if errors.Is(err, ErrRefused) {
+			switch {
+			case errors.Is(err, ErrRefused):
+				s.node.failed(c, r.Key, err)
+				c.lack(r.Key, lackRefused)
 				return
+			case errors.Is(err, ErrIgnored):
+				c.lack(r.Key, lackIgnored)
+				return
+			case errors.Is(err, ErrAway):
+				c.away.Store(true)
+			case !errors.Is(err, errClosed) && !quiet:
+				s.node.failed(c, r.Key, err)
 			}
 			mu.Lock()
-			failures = append(failures, fmt.Errorf("%s: %w", rs[i].Key, err))
+			failed = append(failed, r)
+			failures = append(failures, fmt.Errorf("%s: %w", r.Key, err))
 			mu.Unlock()
 		})
 	}
 	wg.Wait()
-	return failures, again
+	return failed, failures, again
+}
+
+func (c *collection) lack(key, why string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if key != "" {
+		c.idx.lack(key, why)
+	}
+}
+
+// flushDue writes down what was taken, a batch at a time.
+func (n *Node) flushDue(c *collection) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed || !c.idx.due() {
+		return nil
+	}
+	return errors.Join(n.journal.flush(), c.idx.flush())
 }
 
 // take deals with a record of the peer's: what is there is looked at first,
@@ -135,8 +205,7 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) error {
 	}
 	defer c.lockKey(r.Key)()
 	n := s.node
-	part := filepath.Join(n.cfg.Dir, "tmp", c.dir+"-"+short(r.Key)+"-"+r.id())
-	var got *os.File
+	var got Staged
 	defer func() {
 		if got != nil {
 			got.Close()
@@ -144,12 +213,33 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) error {
 	}()
 	for range 5 {
 		c.mu.Lock()
-		if err := n.lookLocked(c, r.Key); err != nil {
+		var ours uint64 // our last change of it that we know
+		l := c.idx.entries[r.Key]
+		if l != nil {
+			ours = l.Version[c.idx.writer]
+		}
+		if r.Version[c.idx.writer] > ours && (l != nil || !r.Deleted) { // one deleted we may have forgotten (Trim)
+			n.restoredLocked(c)
+		}
+		err := n.lookLocked(c, r.Key, false)
+		l = c.idx.entries[r.Key]
+		if errors.Is(err, errWaits) {
+			if o := l.Version.compare(r.Version); o == newer || o == equal {
+				c.mu.Unlock()
+				return nil // nothing new to settle it with
+			}
+			err = n.lookNowLocked(c, r.Key)
+			l = c.idx.entries[r.Key]
+		}
+		if r.Deleted && (l == nil || l.Deleted) && (errors.Is(err, ErrIgnored) || errors.Is(err, ErrRefused)) {
+			err = nil // there is nothing here: that it is deleted is to be known
+		}
+		if err != nil {
 			c.mu.Unlock()
 			return err
 		}
 		done, changed, err := n.settleLocked(c, r, got, s.peer)
-		l := c.idx.entries[r.Key]
+		l = c.idx.entries[r.Key]
 		c.mu.Unlock()
 		if changed && n.cfg.OnChange != nil {
 			n.cfg.OnChange(c.name, r.Key)
@@ -162,22 +252,23 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) error {
 		}
 		if done {
 			if got != nil {
-				got.Close()
+				_ = got.Remove()
 				got = nil
-				_ = os.Remove(part)
 			}
 			return nil
 		}
-		if got, err = s.fetch(ctx, c, r, l, part); err != nil {
+		f, err := s.fetch(ctx, c, r, l)
+		if err != nil {
 			return err
 		}
+		got = f
 	}
 	return ErrChanged
 }
 
 // settleLocked puts r into the collection. Not done: r's bytes (got) are
 // needed first.
-func (n *Node) settleLocked(c *collection, r *Record, got *os.File, peer string) (done, changed bool, err error) {
+func (n *Node) settleLocked(c *collection, r *Record, got Staged, peer string) (done, changed bool, err error) {
 	l := c.idx.entries[r.Key]
 	if l == nil {
 		l = &entry{Record: Record{Key: r.Key, Deleted: true}} // never was: older than any
@@ -213,28 +304,38 @@ func (n *Node) settleLocked(c *collection, r *Record, got *os.File, peer string)
 		e.Stamp = l.Stamp
 		return true, false, n.setLocked(c, e, nil)
 	}
-	// The content for this version is chosen here, and may be another where
-	// the sides are other ones: so it is a change of ours.
-	e.Version = e.Version.bump(n.address, n.now())
-	mine := rank(&l.Record, r) > 0
-	both := !l.Deleted && !r.Deleted
-	if both && c.opts.Merge != nil && n.address > peer {
-		// One of the two merges, the other takes what comes of it: each may
-		// know another base, and two results would go on being merged for
-		// ever. The peer sees the conflict as it pulls from us.
+	if n.address > peer {
+		// One of the two settles it, the other takes what comes of it. For a
+		// merge each may know another base, and two results would go on being
+		// merged for ever; and an answer (Resolver) or a change made on top of
+		// one's own settling would be in conflict with the other's. The peer
+		// sees the conflict as it pulls from us: ours is told of anew, for the
+		// peer may have read it long ago, and have forgotten since what it was
+		// (an item deleted, trimmed, and made again).
+		c.idx.set(*l, true)
 		return true, false, nil
 	}
-	if got == nil && !r.Deleted && (!mine || both && (c.opts.Merge != nil || c.opts.Conflict == KeepBoth)) {
+	// The content for this version is chosen here, and may be another where
+	// the sides are other ones: so it is a change of ours.
+	e.Version = e.Version.bump(c.idx.writer, n.now())
+	mine := rank(&l.Record, r) > 0
+	both := !l.Deleted && !r.Deleted
+	merge := c.merges(&l.Record, r)
+	copyTo := ""
+	if both {
+		copyTo = c.copyKey(&l.Record, r, mine)
+	}
+	if got == nil && !r.Deleted && (!mine || merge || copyTo != "") {
 		return false, false, nil
 	}
-	if both && c.opts.Merge != nil {
+	if merge {
 		done, changed, err := n.mergeLocked(c, l, r, e, got, mine)
 		if done || err != nil {
 			return true, changed, err
 		}
 	}
-	if both && c.opts.Conflict == KeepBoth {
-		if err := n.copyLocked(c, l, r, got, mine); err != nil {
+	if copyTo != "" {
+		if err := n.copyLocked(c, l, r, got, mine, copyTo); err != nil {
 			return true, false, err
 		}
 	}
@@ -260,22 +361,26 @@ func (n *Node) putLocked(c *collection, l *entry, e entry, f Content) error {
 		}
 		return n.setLocked(c, e, nil)
 	}
-	it, err := c.src.Put(Item{Key: e.Key, Size: e.Size, Meta: e.Meta, Modified: e.Modified}, sectionOf(f, e.Size), l.Stamp)
-	if err != nil {
+	var err error
+	if e.Stamp, err = c.write(e.item(), f, l.Stamp); err != nil {
 		return err
 	}
-	e.Stamp = it.Stamp
-	return n.setLocked(c, e, f)
+	var from Content
+	if c.merges(&e.Record) {
+		if from, err = c.src.Open(e.Key); err != nil {
+			from = nil // a merge with no base, at the worst
+		} else {
+			defer from.Close()
+		}
+	}
+	return n.setLocked(c, e, from)
 }
 
 type bytesContent struct{ *bytes.Reader }
 
 func (bytesContent) Close() error { return nil }
 
-func (n *Node) mergeLocked(c *collection, l *entry, r *Record, e entry, got *os.File, mine bool) (done, changed bool, err error) {
-	if l.Size > mergeMax || r.Size > mergeMax {
-		return false, false, nil
-	}
+func (n *Node) mergeLocked(c *collection, l *entry, r *Record, e entry, got Staged, mine bool) (done, changed bool, err error) {
 	f, err := c.src.Open(l.Key)
 	if err != nil {
 		return false, false, errors.Join(err, ErrChanged)
@@ -298,7 +403,9 @@ func (n *Node) mergeLocked(c *collection, l *entry, r *Record, e entry, got *os.
 	}
 	out, err := c.opts.Merge(l.Key, n.baseOf(c, l, r.Version), earlier, later)
 	if err != nil {
-		n.failed(c, l.Key, fmt.Errorf("merging: %w", err))
+		if !errors.Is(err, ErrUnmerged) {
+			n.failed(c, l.Key, fmt.Errorf("merging: %w", err))
+		}
 		return false, false, nil
 	}
 	e.Meta, e.Modified, e.Size = win.Meta, win.Modified, int64(len(out))
@@ -313,24 +420,46 @@ func (n *Node) mergeLocked(c *collection, l *entry, r *Record, e entry, got *os.
 	return true, err == nil, err
 }
 
-// copyLocked puts the side that lost beside the item, before it is written
-// over.
-func (n *Node) copyLocked(c *collection, l *entry, r *Record, got *os.File, mine bool) error {
+// copyKey is where the side that lost goes, "" if nowhere.
+func (c *collection) copyKey(l, r *Record, mine bool) string {
+	lost, won := l, r
+	if mine {
+		lost, won = r, l
+	}
+	switch {
+	case c.opts.Copy != nil:
+		return c.opts.Copy(lost.item(), won.item())
+	case c.opts.Conflict == KeepBoth:
+		return conflictKey(lost)
+	}
+	return ""
+}
+
+// copyLocked puts the side that lost at key, before it is written over.
+func (n *Node) copyLocked(c *collection, l *entry, r *Record, got Staged, mine bool, key string) error {
 	lost := &l.Record
 	if mine {
 		lost = r
 	}
-	key := conflictKey(lost)
-	if len(key) > maxKey {
-		return ErrRefused
-	}
-	if err := n.lookLocked(c, key); err != nil {
-		return err
+	for _, k := range []string{key, beside(key, "-"+lost.id()[:8])} {
+		if key = k; len(key) > maxKey {
+			return ErrRefused
+		}
+		if err := n.lookNowLocked(c, key); err != nil {
+			return err
+		}
+		e := c.idx.entries[key]
+		if e == nil || e.Deleted {
+			break
+		}
+		if e.id() == lost.id() {
+			return nil // another device settled it so already
+		}
 	}
 	stamp := ""
 	if e := c.idx.entries[key]; e != nil {
 		if !e.Deleted {
-			return nil // another device settled it so already
+			return nil // it was, and was changed since
 		}
 		stamp = e.Stamp
 	}
@@ -347,13 +476,77 @@ func (n *Node) copyLocked(c *collection, l *entry, r *Record, got *os.File, mine
 	if _, err := c.src.Put(it, sectionOf(from, lost.Size), stamp); err != nil {
 		return err
 	}
-	return n.lookLocked(c, key)
+	return n.lookNowLocked(c, key)
 }
 
-// fetch brings r's bytes into the file part: blocks that are in it since a
-// try before, or in the item as it is here (l), are not asked for.
-func (s *Session) fetch(ctx context.Context, c *collection, r *Record, l *entry, part string) (*os.File, error) {
-	f, err := os.OpenFile(part, os.O_RDWR|os.O_CREATE, 0o600)
+// from is where a block is on this device: in which item, at what place.
+type from struct {
+	key string
+	off int64
+}
+
+// nearLocked finds the blocks of r that some item here has: the item itself as
+// it is now (l), one of the same content (r is a copy of it, or its new
+// name), and for a large one, any.
+func (c *collection) nearLocked(r *Record, l *entry) map[string]from {
+	at := map[string]from{}
+	if len(r.Blocks) == 0 {
+		return at
+	}
+	want := map[string]bool{}
+	for i := range blockCount(r.Size) {
+		want[string(r.block(i))] = true
+	}
+	of := func(e *entry) {
+		if e == nil || e.Deleted {
+			return
+		}
+		for i := range blockCount(e.Size) {
+			if want[string(e.block(i))] {
+				off, _ := e.blockAt(i)
+				at[string(e.block(i))] = from{e.Key, off}
+			}
+		}
+	}
+	if r.Size > memMax {
+		for _, e := range c.idx.entries {
+			of(e)
+		}
+	} else if k, ok := c.idx.first[string(r.block(0))]; ok {
+		of(c.idx.entries[k])
+	}
+	of(l) // the likeliest: over the others
+	return at
+}
+
+// likest is the item with the most of the blocks, key itself if it has any.
+func likest(at map[string]from, key string) (like string) {
+	n := map[string]int{}
+	for _, f := range at {
+		if f.key == key {
+			return key
+		}
+		if n[f.key]++; n[f.key] > n[like] || n[f.key] == n[like] && f.key < like {
+			like = f.key
+		}
+	}
+	return like
+}
+
+// stage is where r's bytes are put together: a small item in memory, that no
+// secret lies about in a file; a large one in the source's own file, or in
+// ours.
+func (n *Node) stage(c *collection, r *Record, like string) (f Staged, err error) {
+	if r.Size <= memMax {
+		return &memPart{b: make([]byte, r.Size)}, nil
+	}
+	if src, ok := c.src.(Stager); ok {
+		f, err = src.Stage(r.item(), r.id(), like)
+	} else {
+		var file *os.File
+		file, err = disk.Open(filepath.Join(n.cfg.Dir, "tmp", c.dir+"-"+short(r.Key)+"-"+r.id()), os.O_RDWR|os.O_CREATE)
+		f = filePart{file}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -361,15 +554,42 @@ func (s *Session) fetch(ctx context.Context, c *collection, r *Record, l *entry,
 		f.Close()
 		return nil, err
 	}
-	var old Content
-	at := map[string]int64{} // the blocks here, by hash
-	if l != nil && !l.Deleted && blockSize(l.Size) == blockSize(r.Size) {
-		if old, err = c.src.Open(l.Key); err == nil {
-			defer old.Close()
-			for i := range blockCount(l.Size) {
-				at[string(l.block(i))] = i
-			}
-		}
+	return f, nil
+}
+
+type filePart struct{ *os.File }
+
+func (f filePart) Remove() error {
+	f.Close()
+	return os.Remove(f.Name())
+}
+
+type memPart struct{ b []byte }
+
+func (m *memPart) ReadAt(b []byte, off int64) (int, error) {
+	return bytes.NewReader(m.b).ReadAt(b, off)
+}
+
+func (m *memPart) WriteAt(b []byte, off int64) (int, error) {
+	if off < 0 || off+int64(len(b)) > int64(len(m.b)) {
+		return 0, io.ErrShortWrite
+	}
+	return copy(m.b[off:], b), nil
+}
+
+func (m *memPart) Truncate(int64) error { return nil }
+func (m *memPart) Close() error         { return nil }
+func (m *memPart) Remove() error        { return nil }
+
+// fetch brings r's bytes together: blocks that are in the file since a try
+// before, or anywhere in the collection here, are not asked for.
+func (s *Session) fetch(ctx context.Context, c *collection, r *Record, l *entry) (Staged, error) {
+	c.mu.Lock()
+	at := c.nearLocked(r, l)
+	c.mu.Unlock()
+	f, err := s.node.stage(c, r, likest(at, r.Key))
+	if err != nil {
+		return nil, err
 	}
 	ctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
@@ -382,7 +602,7 @@ func (s *Session) fetch(ctx context.Context, c *collection, r *Record, l *entry,
 		}
 		wg.Go(func() {
 			defer func() { <-slots }()
-			if err := s.fetchBlock(ctx, c, r, i, f, old, l, at); err != nil {
+			if err := s.fetchBlock(ctx, c, r, i, f, at); err != nil {
 				cancel(err)
 			}
 		})
@@ -403,16 +623,16 @@ func holds(f io.ReaderAt, off, size int64, hash []byte) bool {
 	return err == nil && bytes.Equal(h.Sum(nil), hash)
 }
 
-func (s *Session) fetchBlock(ctx context.Context, c *collection, r *Record, i int64, f *os.File, old Content, l *entry, at map[string]int64) error {
+func (s *Session) fetchBlock(ctx context.Context, c *collection, r *Record, i int64, f Staged, at map[string]from) error {
 	off, size := r.blockAt(i)
 	hash := r.block(i)
 	if holds(f, off, size, hash) {
 		return nil
 	}
-	if j, ok := at[string(hash)]; ok {
-		from, n := l.blockAt(j)
-		if n == size {
-			_, err := io.Copy(io.NewOffsetWriter(f, off), io.NewSectionReader(old, from, n))
+	if p, ok := at[string(hash)]; ok {
+		if old, err := c.src.Open(p.key); err == nil {
+			_, err := io.Copy(io.NewOffsetWriter(f, off), io.NewSectionReader(old, p.off, size))
+			old.Close()
 			if err == nil && holds(f, off, size, hash) {
 				return nil
 			}

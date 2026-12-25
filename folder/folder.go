@@ -1,0 +1,519 @@
+// Package folder keeps a folder of files the same on several devices.
+//
+//	docs, err := folder.Share(n, "docs", "/Users/anna/Docs", folder.Options{})
+//	go docs.Watch(ctx)
+//	go n.Serve(ctx)
+//
+// Files, folders (empty ones too), the time of change, "executable" and the
+// files' attributes (tags, comments, "downloaded from the internet") are synced;
+// links, owners and rights are not.
+//
+// It keeps things of its own in the folder's ".yggsync": the versions replaced
+// and deleted (Old), files that come, what this system cannot keep. Nothing in
+// it is encrypted.
+package folder
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/svanichkin/yggsync"
+	"github.com/svanichkin/yggsync/internal/disk"
+)
+
+const (
+	service   = ".yggsync"
+	idFile    = service + "/id"
+	stateFile = service + "/state"
+	tmpDir    = service + "/tmp"
+	oldDir    = service + "/old"
+	conflicts = service + "/conflicts"
+
+	waitEvery = 5 * time.Second // for a disk not connected
+	partLife  = 7 * 24 * time.Hour
+)
+
+// Options are a Folder's. Conflict, Rule, Text and CopyWord are to be the same
+// on all the devices.
+type Options struct {
+	// Conflict is what becomes of the earlier of two versions of a file changed
+	// apart; the later one takes its place in any case. A text changed in
+	// different places is merged before that (Text).
+	Conflict Conflict
+	// Rule, if set, says it for each file.
+	Rule func(path string) Conflict
+	// Resolver, if set, makes one file of two by itself, whatever it takes: a
+	// program, a neural network. It gets the paths of the file in place and of
+	// the earlier version, not to be written to, and gives the path of the
+	// result: one of the two, or a new file, that is taken away. It works on
+	// what waits (Ask, that Newest then means too), one at a time, and holds
+	// nothing up. It is needed on one of the devices only. After an error the
+	// two go on waiting (Conflicts).
+	Resolver func(ctx context.Context, now, earlier string) (result string, err error)
+	// Text says which files are merged line by line, of 1 MiB at most (nil: by
+	// their extensions; see IsText). Their past versions are kept in the node's
+	// folder.
+	Text func(path string) bool
+	// CopyWord is the word in the name of a copy ("": "conflict").
+	CopyWord string
+	// Skip says what is not synced here. It stays as it is, on every device.
+	Skip func(path string, dir bool) bool
+	// Attrs says which attributes are synced here (nil: all). Their names are
+	// as "mac:com.apple.metadata:_kMDItemUserTags", "linux:user.x",
+	// "win:Zone.Identifier", "hidden", "locked".
+	Attrs func(name string) bool
+	// KeepOld is how long versions replaced and deleted are kept (0: 30 days;
+	// less: not at all).
+	KeepOld time.Duration
+	// Every is how often Watch looks through the folder (0: a minute).
+	Every time.Duration
+	// Adopt: this is the folder from now on, though it is not the one there was.
+	// What it has not is taken from the other devices, not deleted there.
+	Adopt bool
+}
+
+// Folder is a folder shared.
+type Folder struct {
+	node   *yggsync.Node
+	name   string
+	dir    string
+	id     string
+	idFile atomic.Pointer[fs.FileInfo] // as it was read last
+	opts   Options
+	word   string
+	stop   context.CancelFunc
+	lock   io.Closer
+	ended  sync.WaitGroup
+
+	unsolved chan struct{} // there may be something for the Resolver
+
+	mu        sync.Mutex // the folder's changes, and all below
+	probed    bool
+	anyCase   bool              // the disk takes "A" and "a" for one
+	noExec    bool              // it keeps no "executable"
+	doubles   bool              // macOS keeps attributes in files beside (isDouble)
+	attrsShow bool              // a change of an attribute shows in the stamp
+	disk      map[string]string // by key: where it is, when it is not at the key
+	exact     map[string]bool   // names seen on the disk to the letter (anyCase)
+	said      map[string]twin   // stamps our own changes made another
+	awaited   map[string]bool   // files whose conflict came before the later version
+	taken     map[string]int64  // for the Resolver: the times of what other devices put here
+	state     state
+	dirty     bool
+	touched   map[string]bool // folders whose names are to be on the disk
+	snap      *tree           // of the Scan that goes on
+	attrsAt   map[string]cachedAttrs
+	expireAt  time.Time
+}
+
+type twin struct{ real, said string }
+
+// state is what the system does not keep, in a file.
+type state struct {
+	Wait  map[string]int64           `json:"wait,omitempty"`  // folders deleted that are not empty yet, since when
+	Made  map[string]bool            `json:"made,omitempty"`  // folders made for what is in them; their own record is to come, or was deleted
+	Held  map[string]map[string]held `json:"held,omitempty"`  // attributes, by path
+	Early map[string]bool            `json:"early,omitempty"` // paths in Held of no file yet
+	Files map[string]string          `json:"files,omitempty"` // which file each path in Held is of, to know it under a new name
+	None  map[string]bool            `json:"none,omitempty"`  // paths whose record is there, and is of no attributes
+}
+
+func (s *state) init() {
+	if s.Wait == nil {
+		s.Wait = map[string]int64{}
+	}
+	if s.Made == nil {
+		s.Made = map[string]bool{}
+	}
+	if s.Held == nil {
+		s.Held = map[string]map[string]held{}
+	}
+	if s.Early == nil {
+		s.Early = map[string]bool{}
+	}
+	if s.Files == nil {
+		s.Files = map[string]string{}
+	}
+	if s.None == nil {
+		s.None = map[string]bool{}
+	}
+}
+
+func short(s string) string {
+	h := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(h[:12])
+}
+
+// Share keeps the folder dir the same on all the devices that share one of
+// that name. The first time it has to be there; later, while it is not (its
+// disk is not connected), it is waited for. One folder is to have one name, on
+// one node: while a program has it, another gets yggsync.ErrInUse.
+func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err error) {
+	dir, err = filepath.Abs(dir)
+	if err != nil {
+		return nil, err
+	}
+	if opts.KeepOld == 0 {
+		opts.KeepOld = 30 * 24 * time.Hour
+	}
+	if opts.Every == 0 {
+		opts.Every = time.Minute
+	}
+	if opts.Resolver != nil && opts.Conflict == Newest {
+		opts.Conflict = Ask
+	}
+	if opts.Text == nil {
+		opts.Text = IsText
+	}
+	f := &Folder{
+		node: n, name: name, dir: dir, opts: opts, word: opts.CopyWord, unsolved: make(chan struct{}, 1),
+		disk: map[string]string{}, exact: map[string]bool{}, said: map[string]twin{}, awaited: map[string]bool{}, taken: map[string]int64{},
+		touched: map[string]bool{}, attrsAt: map[string]cachedAttrs{},
+	}
+	if f.word == "" {
+		f.word = "conflict"
+	}
+	f.state.init()
+
+	// The folder's id is in it, and in the node's own folder too: so another
+	// one in its place, or the empty place of a disk, is known.
+	known := filepath.Join(n.Dir(), "folder", short(name))
+	was, err := os.ReadFile(known)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	there, idErr := readID(dir)
+	anew := len(was) == 0 || opts.Adopt && string(was) != there
+	whole := false
+	err = nil
+	switch {
+	case !anew:
+		f.id = string(was)
+		if there == f.id {
+			whole, err = f.load()
+		} else {
+			whole = true // of its state, when it is back
+		}
+	case idErr != nil && !errors.Is(idErr, fs.ErrNotExist):
+		return nil, idErr
+	default:
+		if fi, err := os.Stat(dir); err != nil {
+			return nil, err
+		} else if !fi.IsDir() {
+			return nil, fmt.Errorf("folder: %s is not a folder", dir)
+		}
+		if f.id = there; f.id == "" {
+			f.id = rand.Text()
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	f.lock, err = disk.LockUser(short(f.id + realPath(dir)))
+	if err != nil {
+		return nil, fmt.Errorf("%w: %s", yggsync.ErrInUse, dir)
+	}
+	defer func() {
+		if err != nil {
+			f.lock.Close()
+		}
+	}()
+	err = n.Share(name, content{f}, yggsync.Options{Copy: f.copy, Merge: mergeText, Merges: f.merges, Anew: anew})
+	if err != nil {
+		return nil, err
+	}
+	// Attributes this system does not keep were in the state: with it lost they
+	// are asked of the others.
+	err = n.Share(name+"#attrs", attrs{f}, yggsync.Options{Conflict: yggsync.Newest, Merge: mergeAttrs, Anew: anew || !whole})
+	if err != nil {
+		return nil, errors.Join(err, n.Unshare(name))
+	}
+	if anew {
+		err = os.MkdirAll(filepath.Join(dir, service), 0o700)
+		if err == nil {
+			hide(filepath.Join(dir, service))
+			err = disk.Write(filepath.Join(dir, idFile), []byte(f.id))
+		}
+		if err == nil {
+			err = disk.Write(known, []byte(f.id))
+		}
+		if err != nil {
+			return nil, errors.Join(err, n.Unshare(name), n.Unshare(name+"#attrs"))
+		}
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	f.stop = stop
+	f.clean()
+	_ = f.Scan(ctx) // told to Config.OnError, and looked at again
+	if opts.Resolver != nil {
+		f.ended.Go(func() { f.solve(ctx) })
+	}
+	return f, nil
+}
+
+// realPath is dir with no links on the way, as far as it is there.
+func realPath(dir string) string {
+	for p := dir; ; p = filepath.Dir(p) {
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			return r + dir[len(p):]
+		}
+		if p == filepath.Dir(p) {
+			return dir
+		}
+	}
+}
+
+func readID(dir string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(idFile)))
+	return string(b), err
+}
+
+// load reads the state; whole: it was there.
+func (f *Folder) load() (whole bool, err error) {
+	b, err := os.ReadFile(filepath.Join(f.dir, filepath.FromSlash(stateFile)))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	whole = json.Unmarshal(b, &f.state) == nil
+	if !whole {
+		f.state = state{}
+	}
+	f.state.init()
+	return whole, nil
+}
+
+// open is the folder, if it is there: each thing done with it begins so, and
+// keeps no hold on its disk between.
+func (f *Folder) open() (*os.Root, error) {
+	r, err := os.OpenRoot(f.dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrPermission) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %w", yggsync.ErrAway, err)
+	}
+	if err := f.here(r); err != nil {
+		r.Close()
+		return nil, err
+	}
+	return r, nil
+}
+
+// here is nil if r is the folder still.
+func (f *Folder) here(r *os.Root) error {
+	fi, err := r.Lstat(idFile)
+	if was := f.idFile.Load(); err == nil && was != nil && os.SameFile(fi, *was) && realStamp(fi) == realStamp(*was) {
+		return nil // read before
+	}
+	b, err := r.ReadFile(idFile)
+	if errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	if err != nil || string(b) != f.id {
+		return fmt.Errorf("%w: %s is not the folder it was", yggsync.ErrAway, f.dir)
+	}
+	if fi != nil {
+		f.idFile.Store(&fi)
+	}
+	return nil
+}
+
+// Waiting reports whether the folder is not there now: its disk is not
+// connected. Nothing is sent, taken or deleted meanwhile.
+func (f *Folder) Waiting() bool { return f.node.Waiting(f.name) }
+
+// Scan looks through the folder for what was changed. While the folder is not
+// there (Waiting) it does nothing, and gives yggsync.ErrAway.
+func (f *Folder) Scan(ctx context.Context) error {
+	r, err := f.open()
+	if err != nil {
+		_ = f.node.Scan(ctx, f.name) // the core is to know that it waits
+		_ = f.node.Scan(ctx, f.name+"#attrs")
+		return err
+	}
+	t, err := f.walk(ctx, r)
+	if err == nil {
+		err = f.here(r)
+	}
+	r.Close()
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	f.snap = t
+	f.mu.Unlock()
+	err = errors.Join(f.node.Scan(ctx, f.name), f.node.Scan(ctx, f.name+"#attrs"))
+	f.mu.Lock()
+	f.snap = nil
+	due := time.Now().After(f.expireAt)
+	f.mu.Unlock()
+	if due {
+		f.clean()
+	}
+	return errors.Join(append(t.problems, err)...)
+}
+
+// Dir is where the folder is.
+func (f *Folder) Dir() string { return f.dir }
+
+// Skips reports whether a path in the folder is not synced: by Options.Skip, or
+// for it is the system's own or this package's.
+func (f *Folder) Skips(path string, dir bool) bool {
+	return path == service || strings.HasPrefix(path, service+"/") || f.skipped(path, dir)
+}
+
+// Watch scans the folder time and again until ctx is done. While its disk is
+// not connected, it looks often whether it is back.
+func (f *Folder) Watch(ctx context.Context) error {
+	for {
+		wait := f.opts.Every
+		if f.Waiting() {
+			wait = min(wait, waitEvery)
+		}
+		t := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return ctx.Err()
+		case <-t.C:
+		}
+		if f.Waiting() {
+			r, err := f.open()
+			if err != nil {
+				continue
+			}
+			r.Close()
+		}
+		_ = f.Scan(ctx) // told to Config.OnError
+	}
+}
+
+// Close ends the sharing. The files stay.
+func (f *Folder) Close() error {
+	f.stop()
+	f.ended.Wait()
+	err := errors.Join(f.node.Unshare(f.name), f.node.Unshare(f.name+"#attrs"))
+	_ = f.lock.Close() // closed already, if Close was called before
+	return err
+}
+
+// flush has all that was done be on the disk.
+func (f *Folder) flush() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !f.dirty && len(f.touched) == 0 {
+		return nil
+	}
+	r, err := f.open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if f.dirty {
+		b, err := json.Marshal(f.state)
+		if err != nil {
+			return err
+		}
+		tmp := stateFile + ".new"
+		w, err := r.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+		if err != nil {
+			return err
+		}
+		_, err = w.Write(b)
+		if err := errors.Join(err, syncSoft(w), w.Close()); err != nil {
+			return err
+		}
+		if err := r.Rename(tmp, stateFile); err != nil {
+			return err
+		}
+		f.touched[service] = true
+	}
+	for d := range f.touched {
+		if err := syncNames(r, d); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	if err := syncAll(r); err != nil {
+		return err
+	}
+	f.dirty = false
+	clear(f.touched)
+	return nil
+}
+
+func (f *Folder) touch(p string) { f.touched[path.Dir(p)] = true }
+
+// clean clears away what was left of transfers, and versions kept for long
+// enough.
+func (f *Folder) clean() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	first := f.expireAt.IsZero()
+	f.expireAt = time.Now().Add(time.Hour)
+	r, err := f.open()
+	if err != nil {
+		return
+	}
+	defer r.Close()
+	for _, e := range list(r, tmpDir) {
+		p := tmpDir + "/" + e.Name()
+		if strings.HasPrefix(e.Name(), "swap-") {
+			if first {
+				f.unswap(r, p)
+			}
+			continue
+		}
+		fi, err := r.Lstat(p)
+		if err == nil && (first && strings.HasPrefix(e.Name(), "put-") || time.Since(fi.ModTime()) > partLife) {
+			_ = r.RemoveAll(p)
+		}
+	}
+	for _, e := range list(r, oldDir) {
+		if at, _, ok := parseOld(e.Name()); ok && (f.opts.KeepOld < 0 || time.Since(at) > f.opts.KeepOld) {
+			removeAll(r, oldDir+"/"+e.Name())
+		}
+	}
+}
+
+func list(r *os.Root, dir string) []fs.DirEntry {
+	d, err := r.Open(dir)
+	if err != nil {
+		return nil
+	}
+	defer d.Close()
+	es, _ := d.ReadDir(-1)
+	return es
+}
+
+// removeAll is r.RemoveAll, of locked files too.
+func removeAll(r *os.Root, p string) {
+	if r.RemoveAll(p) == nil {
+		return
+	}
+	for _, e := range list(r, p) {
+		q := p + "/" + e.Name()
+		if e.IsDir() {
+			removeAll(r, q)
+		} else {
+			unlock(r, q)
+		}
+	}
+	_ = r.RemoveAll(p)
+}

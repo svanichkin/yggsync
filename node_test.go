@@ -140,7 +140,7 @@ func TestManyItems(t *testing.T) {
 		t.Fatal(n)
 	}
 	mustMeet(t, a, b)
-	if n := mustMeet(t, a, b); n > 5000 {
+	if n := mustMeet(t, a, b); n > 6000 {
 		t.Fatalf("%d bytes with no news", n)
 	}
 }
@@ -466,5 +466,28 @@ func TestTrimWithoutLost(t *testing.T) {
 	_ = a.Trim()
 	if len(a.collection("c").idx.entries) != 0 {
 		t.Fatal("kept")
+	}
+}
+
+// An item made again under a key whose deletion its device has forgotten and
+// the other has not: it comes there, whichever of the two is to settle.
+func TestMadeAgainAfterTrim(t *testing.T) {
+	for _, names := range [][2]string{{"A", "B"}, {"B", "A"}} {
+		a, b := newDevice(t, names[0], Options{}), newDevice(t, names[1], Options{})
+		together(a, b)
+		a.put("x", "1")
+		mustMeet(t, a, b)
+		b.put("x", "2")
+		mustMeet(t, a, b)
+		a.del("x")
+		mustMeet(t, a, b)
+		mustMeet(t, a, b)
+		a.skew, b.skew = time.Hour, time.Hour
+		if kept(t, a) {
+			t.Fatal("not forgotten")
+		}
+		a.put("x", "again")
+		settle(t, []*device{a, b})
+		want(t, b, map[string]string{"x": "again"})
 	}
 }

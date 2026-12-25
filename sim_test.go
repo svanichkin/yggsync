@@ -21,6 +21,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/svanichkin/yggsync/internal/disk"
 )
 
 // memory is a Source in memory.
@@ -30,6 +32,28 @@ type memory struct {
 	n      int
 	fail   func(key string) error // of Put
 	noList error                  // of List
+	rule   func(key string) error // of Stat, Put, Remove: ErrIgnored and the like
+	disk   map[string]memItem     // as flushing left it
+	noSync error                  // of Flush
+}
+
+// flushing is one whose changes are on the disk after a Flush alone.
+type flushing struct{ *memory }
+
+func (f flushing) Flush() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.noSync == nil {
+		f.disk = maps.Clone(f.items)
+	}
+	return f.noSync
+}
+
+func (m *memory) ruled(key string) error {
+	if m.rule == nil {
+		return nil
+	}
+	return m.rule(key)
 }
 
 type memItem struct {
@@ -47,7 +71,9 @@ func (m *memory) List(context.Context) ([]Item, error) {
 	defer m.mu.Unlock()
 	var out []Item
 	for _, it := range m.items {
-		out = append(out, it.Item)
+		if m.ruled(it.Key) == nil {
+			out = append(out, it.Item)
+		}
 	}
 	return out, nil
 }
@@ -55,6 +81,9 @@ func (m *memory) List(context.Context) ([]Item, error) {
 func (m *memory) Stat(key string) (Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.ruled(key); err != nil {
+		return Item{}, err
+	}
 	it, ok := m.items[key]
 	if !ok {
 		return Item{}, fs.ErrNotExist
@@ -84,6 +113,9 @@ func (m *memory) Put(it Item, r io.Reader, old string) (Item, error) {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if err := m.ruled(it.Key); err != nil {
+		return Item{}, err
+	}
 	if m.items[it.Key].Stamp != old {
 		return Item{}, ErrChanged
 	}
@@ -138,10 +170,26 @@ type device struct {
 	opts Options
 	skew time.Duration
 	tick *atomic.Int64
+	as   func(*memory) Source // nil: itself
+}
+
+// crash is the power gone: what was not flushed is lost, the index has all
+// that was written to it.
+func (d *device) crash() {
+	d.t.Helper()
+	d.src.mu.Lock()
+	d.src.items = maps.Clone(d.src.disk)
+	if d.src.items == nil {
+		d.src.items = map[string]memItem{}
+	}
+	d.src.mu.Unlock()
+	d.lock.Close()
+	d.open()
+	d.scan()
 }
 
 func TestMain(m *testing.M) {
-	syncFile = func(*os.File) error { return nil } // slow, and no power goes here
+	disk.Sync = func(*os.File) error { return nil } // slow, and no power goes here
 	os.Exit(m.Run())
 }
 
@@ -183,7 +231,11 @@ func (d *device) open() {
 	n, err := Open(d.cfg)
 	if err == nil {
 		n.now = d.clock
-		err = n.Share("c", d.src, d.opts)
+		var src Source = d.src
+		if d.as != nil {
+			src = d.as(d.src)
+		}
+		err = n.Share("c", src, d.opts)
 	}
 	if err != nil {
 		d.t.Fatal(err)
@@ -360,7 +412,7 @@ func TestAnyOrder(t *testing.T) {
 		seeds = 20
 	}
 	for name, opts := range map[string]Options{
-		"both": {}, "newest": {Conflict: Newest}, "merge": {Merge: mergeWords},
+		"both": {}, "newest": {Conflict: Newest}, "merge": {Merge: mergeWords}, "flushing": {},
 	} {
 		t.Run(name, func(t *testing.T) {
 			for seed := range seeds {
@@ -369,10 +421,17 @@ func TestAnyOrder(t *testing.T) {
 					r := rand.New(rand.NewPCG(uint64(seed), 7))
 					var ds []*device
 					for i := range 3 + r.IntN(2) {
-						name := string(rune('A' + i))
-						d := newDevice(t, name, opts)
+						who := string(rune('A' + i))
+						d := newDevice(t, who, opts)
 						if i%2 == 1 {
-							d = ownKey(t, name, opts)
+							d = ownKey(t, who, opts)
+						}
+						if name == "flushing" {
+							d.as = func(m *memory) Source { return flushing{m} }
+							if err := d.Node.Close(); err != nil {
+								t.Fatal(err)
+							}
+							d.open()
 						}
 						d.skew = time.Duration(r.IntN(5)-2) * time.Hour
 						ds = append(ds, d)
@@ -393,7 +452,11 @@ func TestAnyOrder(t *testing.T) {
 						case n < 50:
 							d.del(key)
 						case n < 53:
-							d.restart()
+							if d.as != nil && r.IntN(2) == 0 {
+								d.crash()
+							} else {
+								d.restart()
+							}
 						case n < 55:
 							if err := d.Trim(); err != nil {
 								t.Fatal(err)

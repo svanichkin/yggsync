@@ -24,13 +24,18 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/svanichkin/yggsync/internal/disk"
 )
 
 // Config is what a Node is opened with.
@@ -76,13 +81,31 @@ const (
 // Options are a collection's.
 type Options struct {
 	Conflict Conflict
+	// Copy, if set, decides instead of Conflict, for each item: it gives the
+	// key the earlier of the two is put at, or "" for it to be gone. The same
+	// on every device for the same two, best with the time of the change in
+	// it. (Stamp is not set in them.)
+	Copy func(earlier, later Item) string
 	// Merge makes one content of two, if set; on an error Conflict decides.
 	// base is the last content both came from, nil when it is not known.
 	// Of two devices that meet, one merges (the lower address) and the other
 	// takes the result, so all of them must have a Merge or none. Items over
 	// 16 MiB are not merged. Contents to merge from are kept in Config.Dir.
+	// ErrUnmerged: the two are not to be made one; any other error is told to
+	// Config.OnError besides.
 	Merge func(key string, base, earlier, later []byte) ([]byte, error)
+	// Merges says which items Merge is for (nil: all), the same on every
+	// device: only their contents are kept.
+	Merges func(Item) bool
+	// Anew forgets what was known of the collection here: what the source has
+	// is joined with what the others have, and what it has not is taken from
+	// them, not deleted there. For a source that lost its items, or is
+	// another one.
+	Anew bool
 }
+
+// ErrUnmerged is what a Merge returns to leave it to the conflict's rule.
+var ErrUnmerged = errors.New("yggsync: not to be merged")
 
 // Node is this device: its collections and its sessions with the others.
 type Node struct {
@@ -92,6 +115,7 @@ type Node struct {
 	address string
 	now     func() time.Time
 	journal *journal
+	lock    io.Closer // of cfg.Dir
 
 	mu       sync.Mutex
 	cols     map[string]*collection
@@ -111,8 +135,25 @@ type collection struct {
 	idx   *index
 	keys  map[string]*keyLock
 	keyMu sync.Mutex
+	turns map[string]*turns
 
-	reminded bool // remindedLocked has told
+	reminded bool        // remindedLocked has told
+	closed   bool        // Unshare, Close
+	away     atomic.Bool // ErrAway
+}
+
+// merges reports whether these are to be merged.
+func (c *collection) merges(rs ...*Record) bool {
+	for _, r := range rs {
+		if c.opts.Merge == nil || r.Deleted || r.Size > mergeMax || c.opts.Merges != nil && !c.opts.Merges(r.item()) {
+			return false
+		}
+	}
+	return true
+}
+
+func (r *Record) item() Item {
+	return Item{Key: r.Key, Size: r.Size, Meta: r.Meta, Modified: r.Modified}
 }
 
 type keyLock struct {
@@ -144,9 +185,13 @@ func (c *collection) lockKey(key string) (unlock func()) {
 
 const partLife = 7 * 24 * time.Hour // of a download nobody went on with
 
+// ErrInUse: Config.Dir, or a folder shared (package folder), is in use already:
+// the program runs twice.
+var ErrInUse = errors.New("yggsync: the folder is in use by another Node or program")
+
 // Open is the node kept in cfg.Dir (made if need be). One Node at a time
-// may have it open.
-func Open(cfg Config) (*Node, error) {
+// may have it open (ErrInUse).
+func Open(cfg Config) (node *Node, err error) {
 	if cfg.Key != nil && len(cfg.Key) != ed25519.PrivateKeySize {
 		return nil, errors.New("yggsync: the key is not an Ed25519 private key")
 	}
@@ -161,12 +206,24 @@ func Open(cfg Config) (*Node, error) {
 			return nil, err
 		}
 	}
+	lock, err := disk.Lock(filepath.Join(cfg.Dir, "lock"))
+	if errors.Is(err, disk.ErrLocked) {
+		return nil, fmt.Errorf("%w: %s", ErrInUse, cfg.Dir)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			lock.Close()
+		}
+	}()
 	me, err := loadSelf(cfg.Dir)
 	if err != nil {
 		return nil, err
 	}
 	n := &Node{
-		cfg: cfg, network: cfg.Network, key: cfg.Key, self: me, now: time.Now, cols: map[string]*collection{}, sessions: map[*Session]bool{},
+		lock: lock, cfg: cfg, network: cfg.Network, key: cfg.Key, self: me, now: time.Now, cols: map[string]*collection{}, sessions: map[*Session]bool{},
 		devices: map[string]bool{}, wake: make(chan struct{}, 1),
 	}
 	for _, d := range me.Devices {
@@ -243,6 +300,9 @@ func (n *Node) public() ed25519.PublicKey { return n.key.Public().(ed25519.Publi
 // Address is this device's Yggdrasil address: what the others Add.
 func (n *Node) Address() string { return n.address }
 
+// Dir is Config.Dir.
+func (n *Node) Dir() string { return n.cfg.Dir }
+
 // Close ends the sessions and closes the indexes.
 func (n *Node) Close() error {
 	n.mu.Lock()
@@ -260,10 +320,13 @@ func (n *Node) Close() error {
 	var err error
 	for _, c := range cols {
 		c.mu.Lock()
+		c.endLocked()
 		err = errors.Join(err, c.idx.close())
 		c.mu.Unlock()
 	}
-	return errors.Join(err, n.journal.close())
+	err = errors.Join(err, n.journal.close())
+	_ = n.lock.Close() // closed already, if Close was called before
+	return err
 }
 
 // Share adds a collection: the devices that share one of that name keep it
@@ -278,17 +341,30 @@ func (n *Node) Share(name string, src Source, opts Options) error {
 		return fmt.Errorf("yggsync: %q is shared already", name)
 	}
 	dir := short(name)
-	idx, err := openIndex(filepath.Join(n.cfg.Dir, "index", dir+".jsonl"), n.address)
+	file := filepath.Join(n.cfg.Dir, "index", dir+".jsonl")
+	if opts.Anew {
+		if err := ignore(os.Remove(file), fs.ErrNotExist); err != nil {
+			return err
+		}
+	}
+	idx, err := openIndex(file, n.address)
 	if err != nil {
 		return err
 	}
+	if f, ok := src.(Flusher); ok {
+		idx.before = f.Flush
+	}
 	if idx.fresh { // the journal's entries are of the numbers before
-		idx.seq = max(idx.seq, n.journal.seqs[name])
+		olds, _ := filepath.Glob(filepath.Join(n.cfg.Dir, "base", dir+"-*"))
+		for _, p := range olds { // nobody knows what of by now
+			_ = os.Remove(p)
+		}
+		idx.seq = max(idx.seq, n.journal.seq(name))
 		if err := idx.rewrite(); err != nil {
 			return err
 		}
 	}
-	c := &collection{name: name, dir: dir, src: src, opts: opts, idx: idx, keys: map[string]*keyLock{}}
+	c := &collection{name: name, dir: dir, src: src, opts: opts, idx: idx, keys: map[string]*keyLock{}, turns: map[string]*turns{}}
 	n.cols[name] = c
 	if own := idx.seen[n.address]; own.Entry > 0 {
 		if err := n.journal.has(own.Entry, own.Hash); err != nil {
@@ -297,6 +373,30 @@ func (n *Node) Share(name string, src Source, opts Options) error {
 		}
 	}
 	return nil
+}
+
+// Unshare ends the sharing of a collection on this device. When it returns,
+// the source is not used any more; what is there stays. Shared again, it goes
+// on from there.
+func (n *Node) Unshare(name string) error {
+	n.mu.Lock()
+	c := n.cols[name]
+	delete(n.cols, name)
+	n.mu.Unlock()
+	if c == nil {
+		return fmt.Errorf("yggsync: %q is not shared", name)
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.endLocked()
+	return errors.Join(n.journal.flush(), c.idx.close())
+}
+
+// Waiting reports whether the collection's source is not there now
+// (ErrAway). Nothing is sent, taken or deleted until a Scan finds it again.
+func (n *Node) Waiting(name string) bool {
+	c := n.collection(name)
+	return c != nil && c.away.Load()
 }
 
 // short is a name fit for a file of any system.
@@ -336,10 +436,15 @@ func (n *Node) Scan(ctx context.Context, name string) error {
 		return fmt.Errorf("yggsync: %q is not shared", name)
 	}
 	items, err := c.src.List(ctx)
+	if errors.Is(err, ErrAway) {
+		c.away.Store(true)
+		return err
+	}
 	if err != nil {
 		n.failed(c, "", err)
 		return err
 	}
+	back := c.away.Swap(false)
 	there := make(map[string]string, len(items))
 	for _, it := range items {
 		there[it.Key] = it.Stamp
@@ -347,7 +452,7 @@ func (n *Node) Scan(ctx context.Context, name string) error {
 	var look []string // listed or known, and not as known
 	c.mu.Lock()
 	for k, s := range there {
-		if e := c.idx.entries[k]; e == nil || e.Deleted || e.Stamp != s {
+		if e := c.idx.entries[k]; e == nil || e.Deleted || e.Ignored || e.Stamp != s {
 			look = append(look, k)
 		}
 	}
@@ -356,9 +461,58 @@ func (n *Node) Scan(ctx context.Context, name string) error {
 			look = append(look, k)
 		}
 	}
+	var lacks []string
+	for k, why := range c.idx.lacks {
+		if why == lackIgnored {
+			lacks = append(lacks, k)
+		}
+	}
 	c.mu.Unlock()
 	slices.Sort(look)
-	return n.look(ctx, c, look)
+	err = n.look(ctx, c, look, false)
+	c.mu.Lock()
+	if !c.idx.looked && ctx.Err() == nil && !c.closed && !c.away.Load() {
+		c.idx.looked = true
+		c.idx.add(line{Looked: true})
+		err = errors.Join(err, c.idx.flush())
+	}
+	c.mu.Unlock()
+	if n.wanted(c, lacks) || back {
+		n.mu.Lock()
+		for s := range n.sessions {
+			s.pullSoon()
+		}
+		n.mu.Unlock()
+	}
+	if back {
+		n.tell(c)
+	}
+	return err
+}
+
+// wanted looks whether the items ignored until now still are; if not, the
+// others' indexes are to be read again for them.
+func (n *Node) wanted(c *collection, lacks []string) bool {
+	found := false
+	for _, k := range lacks {
+		_, err := c.src.Stat(k)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		c.mu.Lock()
+		c.idx.lack(k, "")
+		found = true
+		c.mu.Unlock()
+	}
+	if found {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		c.idx.readAnew()
+		if err := c.idx.flush(); err != nil && !c.closed {
+			n.failed(c, "", err)
+		}
+	}
+	return found
 }
 
 // Changed looks at these items alone: a watcher told of them.
@@ -367,10 +521,11 @@ func (n *Node) Changed(ctx context.Context, name string, keys ...string) error {
 	if c == nil {
 		return fmt.Errorf("yggsync: %q is not shared", name)
 	}
-	return n.look(ctx, c, keys)
+	return n.look(ctx, c, keys, true)
 }
 
-func (n *Node) look(ctx context.Context, c *collection, keys []string) error {
+// look looks at these; told: something said that they were changed.
+func (n *Node) look(ctx context.Context, c *collection, keys []string, told bool) error {
 	var errs []error
 	c.mu.Lock()
 	before := c.idx.seq
@@ -379,14 +534,21 @@ func (n *Node) look(ctx context.Context, c *collection, keys []string) error {
 			errs = append(errs, ctx.Err())
 			break
 		}
-		if err := n.lookLocked(c, k); err != nil {
+		err := n.lookLocked(c, k, told)
+		if errors.Is(err, errClosed) || errors.Is(err, ErrAway) {
+			errs = append(errs, err)
+			break
+		}
+		if ignore(ignore(err, ErrIgnored), errWaits) != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", k, err))
 			n.failed(c, k, err)
 		}
 		c.mu.Unlock() // the others' turn: a big item takes long
 		c.mu.Lock()
 	}
-	errs = append(errs, n.journal.flush(), c.idx.flush())
+	if !c.closed {
+		errs = append(errs, n.journal.flush(), c.idx.flush())
+	}
 	news := c.idx.seq != before
 	c.mu.Unlock()
 	if news {
@@ -397,28 +559,69 @@ func (n *Node) look(ctx context.Context, c *collection, keys []string) error {
 
 // lookLocked brings the index up to what the source has of key. An item
 // being written just now stays as it was: its writer's end is a change too.
-func (n *Node) lookLocked(c *collection, key string) error {
+// errWaits: what was changed is not to be told of yet (ErrLoop).
+func (n *Node) lookLocked(c *collection, key string, told bool) error {
+	if c.closed {
+		return errClosed
+	}
 	e := c.idx.entries[key]
 	it, err := c.src.Stat(key)
+	if errors.Is(err, ErrAway) {
+		c.away.Store(true)
+		return err
+	}
+	if errors.Is(err, ErrIgnored) {
+		if e != nil && !e.Deleted && !e.Ignored {
+			same := *e
+			same.Ignored = true
+			c.idx.set(same, false)
+			c.idx.lack(key, lackIgnored)
+		}
+		return err
+	}
 	if errors.Is(err, fs.ErrNotExist) {
 		if e == nil || e.Deleted {
 			return nil
 		}
+		if e.Ignored { // when it went, and whether for all, nobody saw
+			c.idx.drop(key)
+			c.idx.readAnew()
+			return nil
+		}
+		if c.waitsLocked(e, "") || n.loopsLocked(c, e, "", "") {
+			return errWaits
+		}
 		return n.setLocked(c, entry{Own: true, Record: Record{
-			Key: key, Version: e.Version.bump(n.address, n.now()), Deleted: true, Modified: n.now().UnixMilli(),
+			Key: key, Version: e.Version.bump(c.idx.writer, n.now()), Deleted: true, Modified: n.now().UnixMilli(),
 		}}, nil)
 	}
 	if err != nil {
 		return err
 	}
 	if e != nil && !e.Deleted && e.Stamp == it.Stamp {
+		if e.Ignored {
+			same := *e
+			same.Ignored = false
+			c.idx.set(same, true)
+		}
 		return nil
+	}
+	if e != nil && c.waitsLocked(e, it.Stamp) {
+		return errWaits
+	}
+	if only, ok := strings.CutPrefix(it.Meta, SameMeta); ok {
+		if it.Meta = ""; e != nil && (only == "" || only == e.Meta) {
+			it.Meta = e.Meta
+		}
 	}
 	if err := checkItem(it); err != nil {
 		return err
 	}
 	f, err := c.src.Open(key)
 	if err != nil {
+		if errors.Is(err, ErrAway) {
+			c.away.Store(true)
+		}
 		return ignore(err, fs.ErrNotExist)
 	}
 	defer f.Close()
@@ -430,16 +633,26 @@ func (n *Node) lookLocked(c *collection, key string) error {
 		return err
 	}
 	r := Record{Key: key, Size: it.Size, Meta: it.Meta, Modified: it.Modified, Blocks: blocks}
+	writer := c.idx.writer
+	if r.Modified == 0 {
+		r.Modified = n.now().UnixMilli()
+		if e == nil && !c.idx.looked && !told { // it may have been so for years
+			writer += found
+		}
+	}
 	if e != nil && e.id() == r.id() { // only touched
 		same := *e
-		same.Stamp = it.Stamp
-		c.idx.set(same, false)
+		same.Stamp, same.Ignored = it.Stamp, false
+		c.idx.set(same, e.Ignored)
 		return nil
 	}
 	if e != nil {
+		if n.loopsLocked(c, e, r.id(), it.Stamp) {
+			return errWaits
+		}
 		r.Version = e.Version
 	}
-	r.Version = r.Version.bump(n.address, n.now())
+	r.Version = r.Version.bump(writer, n.now())
 	return n.setLocked(c, entry{Record: r, Stamp: it.Stamp, Own: true}, f)
 }
 
@@ -447,6 +660,9 @@ func (n *Node) lookLocked(c *collection, key string) error {
 // e's bytes (nil: none are kept).
 func (n *Node) setLocked(c *collection, e entry, from Content) error {
 	if c.opts.Merge != nil {
+		if !c.merges(&e.Record) {
+			from = nil
+		}
 		n.keepPast(c, &e, from)
 	}
 	ev := Event{At: n.now().UnixMilli(), What: EventChanged, Peer: e.from, Seq: c.idx.seq + 1}
@@ -471,11 +687,40 @@ func (n *Node) setLocked(c *collection, e entry, from Content) error {
 	return nil
 }
 
+var errWaits = errors.New("yggsync: the change waits")
+
+// lookNowLocked is lookLocked, and nothing waits.
+func (n *Node) lookNowLocked(c *collection, key string) error {
+	err := n.lookLocked(c, key, false)
+	if errors.Is(err, errWaits) {
+		c.goLocked(key)
+		err = n.lookLocked(c, key, false)
+	}
+	return err
+}
+
 func ignore(err, what error) error {
 	if errors.Is(err, what) {
 		return nil
 	}
 	return err
+}
+
+// Item is an item as last seen.
+func (n *Node) Item(name, key string) (Item, bool) {
+	c := n.collection(name)
+	if c == nil {
+		return Item{}, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	e := c.idx.entries[key]
+	if e == nil || e.Deleted || e.Ignored {
+		return Item{}, false
+	}
+	it := e.item()
+	it.Stamp = e.Stamp
+	return it, true
 }
 
 // Items is what the collection holds, as last seen, by key.
@@ -488,7 +733,7 @@ func (n *Node) Items(name string) []Item {
 	defer c.mu.Unlock()
 	var out []Item
 	for _, e := range c.idx.entries {
-		if !e.Deleted {
+		if !e.Deleted && !e.Ignored {
 			out = append(out, Item{Key: e.Key, Size: e.Size, Meta: e.Meta, Modified: e.Modified, Stamp: e.Stamp})
 		}
 	}

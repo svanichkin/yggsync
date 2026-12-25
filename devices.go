@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+
+	"github.com/svanichkin/yggsync/internal/disk"
 )
 
 // self is what the node keeps of itself and the others, in device.json.
@@ -53,7 +55,7 @@ func (n *Node) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	return writeFile(filepath.Join(n.cfg.Dir, "device.json"), b)
+	return disk.Write(filepath.Join(n.cfg.Dir, "device.json"), b)
 }
 
 // Add makes the device at that Yggdrasil address one of ours: from now on

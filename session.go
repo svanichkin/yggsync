@@ -188,7 +188,17 @@ func (s *Session) telling() {
 }
 
 func (s *Session) hello() helloMsg {
-	return helloMsg{Proto: protocol, Collections: s.node.names(), Key: s.node.public()}
+	// One whose source is away is not to be asked for now.
+	names := slices.DeleteFunc(s.node.names(), s.node.Waiting)
+	return helloMsg{Proto: protocol, Collections: names, Key: s.node.public()}
+}
+
+// pullSoon has Run look at the peer's again.
+func (s *Session) pullSoon() {
+	select {
+	case s.news <- struct{}{}:
+	default:
+	}
 }
 
 func (s *Session) answer(ctx context.Context, method string, params json.RawMessage) (any, error) {
@@ -203,10 +213,7 @@ func (s *Session) answer(ctx context.Context, method string, params json.RawMess
 		}
 		return s.hello(), s.node.learn(s.peer, h.Key, true)
 	case "changed":
-		select {
-		case s.news <- struct{}{}:
-		default:
-		}
+		s.pullSoon()
 		return nil, nil
 	case "index":
 		var a indexAsk
@@ -237,6 +244,9 @@ func (s *Session) answer(ctx context.Context, method string, params json.RawMess
 		}
 		c.mu.Lock()
 		defer c.mu.Unlock()
+		if c.closed {
+			return nil, nil
+		}
 		s.node.hearLocked(c, m.Seen)
 		return nil, c.idx.flush()
 	case "get":
@@ -256,6 +266,12 @@ func (s *Session) answer(ctx context.Context, method string, params json.RawMess
 func (n *Node) page(c *collection, a indexAsk) (*indexPage, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.closed || c.away.Load() {
+		return nil, errGone
+	}
+	if a.Epoch == c.idx.epoch && a.After > c.idx.seq {
+		n.restoredLocked(c)
+	}
 	if a.Epoch != c.idx.epoch {
 		a.After = 0
 	}
@@ -273,21 +289,29 @@ var errGone = &rpcError{codeGone, "gone"}
 func (c *collection) piece(a getAsk) ([]byte, error) {
 	c.mu.Lock()
 	e := c.idx.entries[a.Key]
+	damaged := c.idx.lacks[a.Key] == lackDamaged
 	c.mu.Unlock()
-	if e == nil || e.Deleted || e.id() != a.ID {
+	if e == nil || e.Deleted || e.id() != a.ID || damaged {
 		return nil, errGone
 	}
 	if a.Size <= 0 || a.Size > pieceSize || a.From < 0 || a.From > e.Size-a.Size {
 		return nil, &rpcError{codeFailed, "out of the item"}
 	}
 	it, err := c.src.Stat(a.Key)
-	if errors.Is(err, fs.ErrNotExist) || err == nil && it.Stamp != e.Stamp {
+	var f Content
+	if err == nil {
+		if it.Stamp != e.Stamp {
+			return nil, errGone
+		}
+		f, err = c.src.Open(a.Key)
+	}
+	if errors.Is(err, ErrAway) {
+		c.away.Store(true)
+		return nil, errGone // and the next hello does not name it
+	}
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrIgnored) {
 		return nil, errGone
 	}
-	if err != nil {
-		return nil, err
-	}
-	f, err := c.src.Open(a.Key)
 	if err != nil {
 		return nil, err
 	}
@@ -300,19 +324,19 @@ func (c *collection) piece(a getAsk) ([]byte, error) {
 }
 
 // Sync has each side take what it lacks from the other, and ends when both
-// have it.
+// have it: this one takes, the peer does, and this one once more, what came of
+// the conflicts the peer settled. What could not be taken the first time may
+// have waited for just that.
 func (s *Session) Sync(ctx context.Context) error {
-	if err := s.Pull(ctx); err != nil {
-		return err
-	}
-	if _, err := s.rpc.callFor(ctx, 0, "pull", struct{}{}); err != nil {
-		return err
-	}
-	return nil
+	_ = s.Pull(ctx)
+	_, err := s.rpc.callFor(ctx, 0, "pull", struct{}{})
+	return errors.Join(err, s.Pull(ctx))
 }
 
 // Pull takes all the peer has that is news here. What could not be taken is
-// in the error, and is asked for again the next time.
+// in the error, and is asked for again the next time. A collection whose
+// source is away (Node.Waiting) is passed over. Of two devices the one of the
+// lower address settles a conflict, as it pulls: see Sync.
 func (s *Session) Pull(ctx context.Context) error {
 	s.pulling.Lock()
 	defer s.pulling.Unlock()
@@ -328,12 +352,18 @@ func (s *Session) Pull(ctx context.Context) error {
 	}
 	var errs []error
 	for _, name := range s.node.names() {
-		if c := s.node.collection(name); c != nil && slices.Contains(h.Collections, name) {
+		if c := s.node.collection(name); c != nil && !c.away.Load() && slices.Contains(h.Collections, name) {
 			var err error
 			for range 5 { // what changed there as we read is read again
 				if err = s.pull(ctx, c); !errors.Is(err, errAgain) {
 					break
 				}
+			}
+			if err == nil {
+				err = s.mend(ctx, c)
+			}
+			if c.away.Load() || errors.Is(err, errClosed) || errors.Is(err, ErrAway) {
+				continue // it waits, or is shared no more: nothing is wrong
 			}
 			if err != nil {
 				errs = append(errs, fmt.Errorf("%s: %w", name, err))

@@ -1,0 +1,161 @@
+package folder
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/svanichkin/yggsync"
+)
+
+const oldTime = "2006-01-02 15-04-05"
+
+// Old is a version of a file another device's change replaced or deleted here.
+type Old struct {
+	Path    string    // in the folder
+	File    string    // where the version is now
+	At      time.Time // when it was put aside
+	Deleted bool      // not replaced
+}
+
+func parseOld(name string) (at time.Time, deleted, ok bool) {
+	name, _, _ = strings.Cut(name, "~")
+	if len(name) < len(oldTime)+1 {
+		return at, false, false
+	}
+	at, err := time.ParseInLocation(oldTime, name[:len(oldTime)], time.UTC)
+	return at, name[len(oldTime)+1:] == "deleted", err == nil
+}
+
+// oldPlace is a new place for a file that is put aside. f.mu is held.
+func (f *Folder) oldPlace(r *os.Root, key, why string) (string, error) {
+	dir := oldDir + "/" + time.Now().UTC().Format(oldTime) + " " + why
+	for i := 1; ; i++ {
+		p := dir + "/" + key
+		if i > 1 {
+			p = fmt.Sprint(dir, "~", i, "/", key)
+		}
+		if err := r.MkdirAll(path.Dir(p), 0o700); err != nil {
+			if i < 100 { // a file is where a folder is to be
+				continue
+			}
+			return "", err
+		}
+		if _, err := r.Lstat(p); errors.Is(err, fs.ErrNotExist) {
+			f.touch(p)
+			return p, nil
+		}
+	}
+}
+
+// Old are the versions kept, the oldest first.
+func (f *Folder) Old() ([]Old, error) {
+	r, err := f.open()
+	if err != nil {
+		return nil, err
+	}
+	defer r.Close()
+	var out []Old
+	err = fs.WalkDir(r.FS(), oldDir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || junk(d.Name()) || f.doubles && strings.HasPrefix(d.Name(), double) {
+			return err
+		}
+		dir, key, _ := strings.Cut(strings.TrimPrefix(p, oldDir+"/"), "/")
+		if at, deleted, ok := parseOld(dir); ok && key != "" {
+			if k, ok := strings.CutPrefix(key, conflicts+"/"); ok {
+				_, key, _ = strings.Cut(k, "/")
+			}
+			out = append(out, Old{key, filepath.Join(f.dir, filepath.FromSlash(p)), at, deleted})
+		}
+		return nil
+	})
+	if errors.Is(err, fs.ErrNotExist) {
+		err = nil
+	}
+	return out, err
+}
+
+// Restore puts an old version back in its place, on every device. The one
+// there is put aside in its turn.
+func (f *Folder) Restore(ctx context.Context, o Old) error {
+	p, err := filepath.Rel(f.dir, o.File)
+	if err != nil {
+		return err
+	}
+	return f.bring(ctx, filepath.ToSlash(p), o.Path, time.Now(), nil)
+}
+
+// bring puts a copy of the file at from, a path in the folder, in the place of
+// key: a change of this device's. stamp, if any, is of the one it is to replace.
+func (f *Folder) bring(ctx context.Context, from, key string, at time.Time, stamp *string) error {
+	r, err := f.open()
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	src, err := r.Open(from)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	fi, err := src.Stat()
+	if err != nil {
+		return err
+	}
+	if err := r.MkdirAll(tmpDir, 0o700); err != nil {
+		return err
+	}
+	tmp := tmpDir + "/put-" + short(from+key)
+	_ = r.Remove(tmp)
+	if clone(r, src, tmp) != nil {
+		_ = r.Remove(tmp)
+		if err := f.room(fi.Size()); err != nil {
+			return err
+		}
+		if tmp, err = f.write(r, src, fi.Size()); err != nil {
+			return err
+		}
+	}
+	unlock(r, tmp)
+	it := yggsync.Item{Key: key, Size: fi.Size(), Modified: at.UnixMilli()}
+	if fi.Mode()&0o111 != 0 && !f.noExec {
+		it.Meta = metaExec
+	}
+	old := ""
+	if stamp != nil {
+		old = *stamp
+	} else if now, err := (content{f}).Stat(key); err == nil {
+		old = now.Stamp
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	if _, err := f.place(r, tmp, it, old); err != nil {
+		_ = r.Remove(tmp)
+		return err
+	}
+	return f.changed(ctx, key)
+}
+
+// changed tells the core of a change made here, with the folders made for it.
+func (f *Folder) changed(ctx context.Context, keys ...string) error {
+	var all []string
+	f.mu.Lock()
+	for _, k := range keys {
+		for d := path.Dir(k); d != "."; d = path.Dir(d) {
+			if f.state.Made[d] {
+				delete(f.state.Made, d)
+				f.dirty = true
+				all = append(all, d)
+			}
+		}
+		all = append(all, k)
+	}
+	f.mu.Unlock()
+	return errors.Join(f.flush(), f.node.Changed(ctx, f.name, all...))
+}

@@ -12,13 +12,25 @@ go test -race -c -o "$out/race" . && go test -c -o "$out/test" . || exit 1
 names=() pids=()
 part() { # name, then the command
 	names+=("$1")
-	"${@:2}" >"$out/$1.log" 2>&1 &
+	(s=$SECONDS; "${@:2}" >"$out/$1.log" 2>&1; r=$?; echo "$1: $((SECONDS - s)) s"; exit $r) &
 	pids+=($!)
 }
 part vet go vet ./...
-part race "$out/race" -test.short -test.timeout 5m
+part race-simulation "$out/race" -test.short -test.run '^TestAnyOrder$' -test.timeout 5m
+part race-unit "$out/race" -test.short -test.skip '^TestAnyOrder$' -test.timeout 5m
 part simulation "$out/test" -test.run '^TestAnyOrder$' -test.timeout 5m
 part unit "$out/test" -test.skip '^TestAnyOrder$' -test.timeout 5m
+part kv go test ./kv
+part kv-race go test -race -short ./kv ./sourcetest
+part text go test -race -short ./text
+part text-long go test ./text
+part folder go test ./folder
+part folder-race go test -race -short ./folder
+part cases go test -skip 'Conflict|Answers|DeletedAndChanged' ./cases
+part cases-conflicts go test -run 'Conflict|Answers|DeletedAndChanged' ./cases
+part cases-race go test -race -run 'Live|CutOff$/folder-database|TestConflictResolver/both/changed_on|Document' ./cases
+part disk go test -race ./internal/...
+part watch bash -c 'cd folder/watch && go vet . && go test -race . && for o in linux windows; do GOOS=$o go build . || exit 1; done'
 part yggdrasil go -C yggtest test -count=1 ./...
 part builds bash -c 'for t in darwin/arm64 linux/amd64 linux/arm windows/amd64 android/arm64 plan9/amd64; do
 	CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build ./... || { echo "$t"; exit 1; }; done

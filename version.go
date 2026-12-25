@@ -2,12 +2,30 @@ package yggsync
 
 import (
 	"maps"
+	"strings"
 	"time"
 )
 
-// Version is which changes an item has seen: for each device, the number of
-// its last one. A device's numbers for a key only go up.
+// Version is which changes an item has seen: for each writer, the number of
+// its last one. A writer is a device with one index: its address, and after
+// "/" the index's own name. A device that lost its index is another writer: what
+// it has may be old (from a backup), and is not on top of its changes
+// before. A writer's numbers for a key only go up.
 type Version map[string]uint64
+
+// found is the end of a writer's name for what the first look into a source
+// found, of a time that is not known: a change of a known time wins over it.
+const found = "?"
+
+// justFound reports whether nobody is known to have changed it.
+func (v Version) justFound() bool {
+	for w := range v {
+		if !strings.HasSuffix(w, found) {
+			return false
+		}
+	}
+	return len(v) > 0
+}
 
 type order int
 
@@ -49,11 +67,11 @@ func (v Version) join(o Version) Version {
 	return j
 }
 
-// bump is v and one more change by device. The number is the clock's
-// milliseconds where they are ahead: a device that lost its index does not
+// bump is v and one more change by writer. The number is the clock's
+// milliseconds where they are ahead: an index put back from a backup does not
 // give out again the numbers it gave before.
-func (v Version) bump(device string, now time.Time) Version {
+func (v Version) bump(writer string, now time.Time) Version {
 	b := v.join(nil)
-	b[device] = max(b[device]+1, uint64(max(now.UnixMilli(), 0)))
+	b[writer] = max(b[writer]+1, uint64(max(now.UnixMilli(), 0)))
 	return b
 }
