@@ -68,6 +68,23 @@ err = n.Serve(ctx)             // or for good: answers, redials, tells of change
 | `Verify` | check every item, signature and the journal |
 | `Trim` | forget old history all devices have (`Serve` does it) |
 
+**History.** `for e, err := range n.History()`: `e.What` is `EventChanged`
+(here), `EventTaken` (from another device) or `EventSettled` (a conflict,
+settled here); `e.At` is when, `e.Peer` whom it came through; `e.Change` has
+the collection, the key, the device that made it (`By`) and whether it was a
+deletion.
+
+**Status.** `Last` is when the device was last up to date, by its own clock;
+`Behind`, that it lacks something that is here.
+
+**Errors.** `ErrNoYggdrasil` from `Open`: no `Network` given and no Yggdrasil
+on the computer. `ErrDamaged` from `Verify`: an item's bytes are not those that
+were signed.
+
+**Connections of your own.** `Connect` runs the exchange over any connection
+whose other end you have made sure of; `Session` has `Run`, `Pull`, `Sync` and
+`Close`. `AddressOf` gives the address of a node's key.
+
 Every device is to be told of all the others: history is kept for those it
 knows.
 
@@ -90,7 +107,11 @@ type Network interface {
 
 ```go
 node, err := ygg.New("node.json")
-n, err := yggsync.Open(yggsync.Config{Dir: dir, Network: node})
+n, err := yggsync.Open(yggsync.Config{
+	Dir:     dir,
+	Network: node,
+	Key:     ed25519.PrivateKey(node.Config.PrivateKey), // signs the history; for good
+})
 ```
 
 It must be Yggdrasil, or as good: the library adds no encryption, and takes

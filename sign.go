@@ -10,7 +10,9 @@ import (
 )
 
 // Signed is a change as the device that made it signed it: no device it
-// goes through can alter it, or make one in another's name.
+// goes through can alter it. Nor can one make a change in another's name,
+// where that device signs with its node's key (Config.Key); where it does
+// not, one that rests on another device's word is marked (Event.Told).
 type Signed struct {
 	Collection string  `json:"collection"`
 	Key        string  `json:"key"`
