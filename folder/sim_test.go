@@ -2,12 +2,14 @@ package folder
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"iter"
 	"maps"
 	"math/rand/v2"
@@ -16,9 +18,11 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -56,6 +60,7 @@ func talk(a, b *device, left int64) error {
 // Three devices do anything, and meet in any order: in the end their folders
 // are the same, and no version is lost but those a person did away with.
 func TestAnyOrder(t *testing.T) {
+	setUmask(cmp.Or(os.Getenv("YGGSYNC_UMASK"), "022"))
 	t.Parallel()
 	runs := 40
 	if s := os.Getenv("YGGSYNC_RUNS"); s != "" {
@@ -69,6 +74,16 @@ func TestAnyOrder(t *testing.T) {
 			t.Parallel()
 			anyOrder(t, uint64(seed))
 		})
+	}
+}
+
+// The same, where all that is made is closed to the others.
+func TestAnyOrderStrict(t *testing.T) {
+	t.Parallel()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAnyOrder$", "-test.short", "-test.timeout=5m")
+	cmd.Env = append(os.Environ(), "YGGSYNC_UMASK=077")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
 	}
 }
 
@@ -98,7 +113,24 @@ func anyOrder(t *testing.T, seed uint64) {
 		i := rnd.IntN(len(all))
 		d := all[i]
 		p := names[rnd.IntN(len(names))]
-		switch rnd.IntN(10) {
+		switch rnd.IntN(14) {
+		case 10:
+			d = d.killed(o)
+			all[i] = d
+		case 13: // closed as it looks through its folder, and is met with
+			was := d
+			var work sync.WaitGroup
+			work.Go(func() { _ = was.Scan(ctx) })
+			work.Go(func() { _ = talk(was, all[(i+1)%3], 1<<40) })
+			time.Sleep(time.Duration(rnd.IntN(20_000)) * time.Microsecond)
+			d = d.again(o)
+			all[i] = d
+			work.Wait()
+		case 11, 12: // closed to others, or opened
+			_ = os.Chmod(d.path(p), []fs.FileMode{0o600, 0o700, 0o644, 0o755}[rnd.IntN(4)])
+			if fi, err := os.Stat(d.path(p)); err == nil && fi.IsDir() {
+				_ = os.Chmod(d.path(p), 0o700|fi.Mode().Perm())
+			}
 		case 0, 1, 2, 3:
 			if path.Ext(p) == "" {
 				_ = os.Mkdir(d.path(p), 0o777)
@@ -217,7 +249,28 @@ func anyOrder(t *testing.T, seed uint64) {
 				t.Fatalf("the attributes of %s differ", k)
 			}
 		}
+		for _, d := range all { // what is told of as closed is so
+			b, _, _ := attrs{d.Folder}.look(k)
+			fi := must2(os.Stat(d.path(k)))
+			if runtime.GOOS != "windows" && strings.Contains(string(b), attrPrivate) && fi.Mode()&0o077 != 0 {
+				t.Fatalf("%s is open on %s", k, d.name)
+			}
+		}
 	}
+}
+
+var endings atomic.Int64
+
+// killed is the device begun again after its program was killed: what was not on the
+// disk is lost. (Its folders have other names: the one killed finds nothing there.)
+func (d *device) killed(o Options) *device {
+	d.t.Helper()
+	n := endings.Add(1)
+	core, dir := fmt.Sprint(d.core, "-", n), fmt.Sprint(d.dir, "-", n)
+	must(d.t, os.Rename(d.core, core))
+	must(d.t, os.Rename(d.dir, dir))
+	must(d.t, os.Remove(filepath.Join(core, "lock")))
+	return open(d.t, d.name, core, dir, o)
 }
 
 func set(keys iter.Seq[string]) map[string]bool {
@@ -247,10 +300,20 @@ func whole(b []byte) bool {
 // each file is whole, the old one or the new.
 func TestKilled(t *testing.T) {
 	if dir := os.Getenv("YGGSYNC_KILLED"); dir != "" {
+		setUmask(os.Getenv("YGGSYNC_UMASK"))
 		takeOver(t, dir)
 		return
 	}
 	t.Parallel()
+	for _, umask := range []string{"022", "077"} {
+		t.Run(umask, func(t *testing.T) {
+			t.Parallel()
+			killing(t, umask)
+		})
+	}
+}
+
+func killing(t *testing.T, umask string) {
 	a := open(t, "a", t.TempDir(), t.TempDir(), Options{})
 	must(t, a.n.Add(sourcetest.Node(t, "b").Address()))
 	core, dir := t.TempDir(), t.TempDir()
@@ -280,10 +343,13 @@ func TestKilled(t *testing.T) {
 			}
 			must(t, os.WriteFile(a.path(fmt.Sprint("f", f, ".bin")), selfTold(i*10+f, size), 0o666))
 		}
+		name := fmt.Sprint("d", i, "/f") // new ones each time
+		must(t, os.Mkdir(filepath.Dir(a.path(name)), 0o777))
+		must(t, os.WriteFile(a.path(name), []byte("1"), 0o666))
 		a.scan()
 		last := i == kills-1
 		cmd := exec.Command(os.Args[0], "-test.run=^TestKilled$")
-		cmd.Env = append(os.Environ(), "YGGSYNC_KILLED="+core+"\n"+dir+"\n"+l.Addr().String())
+		cmd.Env = append(os.Environ(), "YGGSYNC_UMASK="+umask, "YGGSYNC_KILLED="+core+"\n"+dir+"\n"+l.Addr().String())
 		out := &bytes.Buffer{}
 		cmd.Stdout, cmd.Stderr = out, out
 		must(t, cmd.Start())
@@ -304,6 +370,12 @@ func TestKilled(t *testing.T) {
 		name := fmt.Sprint("f", f, ".bin")
 		if !bytes.Equal(must2(os.ReadFile(filepath.Join(dir, name))), must2(os.ReadFile(a.path(name)))) {
 			t.Fatalf("%s is not the same in the end", name)
+		}
+	}
+	// Those closed there by the umask alone, are not here.
+	for k := range a.all() {
+		if must2(os.Stat(a.path(k))).Mode()&0o044 != 0o044 && runtime.GOOS != "windows" {
+			t.Errorf("%s is closed", k)
 		}
 	}
 }

@@ -301,7 +301,7 @@ func TestNothingAfterClose(t *testing.T) {
 	meet(t, a, b)
 	a.write("f", "22")
 	a.scan()
-	time.Sleep(5 * time.Millisecond)
+	later()
 	b.write("f", "333")
 	meet(t, a, b)
 	meet(t, a, b)

@@ -9,7 +9,6 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/svanichkin/yggsync"
 )
@@ -18,7 +17,7 @@ import (
 func apart(t *testing.T, a, b *device, p string) {
 	t.Helper()
 	a.write(p, "earlier")
-	time.Sleep(5 * time.Millisecond)
+	later()
 	b.write(p, "later")
 	meet(t, a, b)
 }

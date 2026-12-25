@@ -41,7 +41,7 @@ func (n *Node) Verify(ctx context.Context) error {
 			if ctx.Err() != nil {
 				return errors.Join(append(errs, ctx.Err())...)
 			}
-			err := n.verify(c, e)
+			err := n.verify(ctx, c, e)
 			if errors.Is(err, ErrAway) || errors.Is(err, errClosed) {
 				errs = append(errs, fmt.Errorf("%s: %w", name, err))
 				break
@@ -54,17 +54,17 @@ func (n *Node) Verify(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-func (n *Node) verify(c *collection, e *entry) error {
+func (n *Node) verify(ctx context.Context, c *collection, e *entry) error {
 	if err := e.check(n, c.name); err != nil {
 		return err
 	}
 	if e.Deleted || e.Ignored {
 		return nil
 	}
-	_, done, err := c.uses.enter(context.Background())
+	ctx, done, err := c.uses.enter(ctx)
 	if err != nil {
 		return err
 	}
 	defer done()
-	return ignore(n.sound(c, e), ErrChanged)
+	return ignore(n.sound(ctx, c, e), ErrChanged)
 }

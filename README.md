@@ -236,6 +236,11 @@ have changed (for a file: its time, size and inode). `Put` and `Remove` are
 given the stamp the library knew, and answer `ErrChanged` when the item is
 another by now, so that a change made at that very moment is not lost.
 
+Where times go by steps (4 ms on Linux, about 16 on Windows), an item changed
+twice within one has the same stamp both times. End the stamp of an item changed
+just now with `yggsync.Unsettled`: it is read again at each look, until you give
+the stamp without it.
+
 Two things to mind:
 
 - `List` must fail when it cannot tell what is there (the disk is not

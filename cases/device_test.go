@@ -457,8 +457,26 @@ func want(t *testing.T, notes map[string]string, ds ...*device) {
 	}
 }
 
-// later is for the next change to be of a later time.
-func later() { time.Sleep(3 * time.Millisecond) }
+// later is for the next change to be of a later time, a file's too: those go by steps,
+// and are behind the clock (by 25 ms on a busy Linux).
+func later() {
+	f, err := os.CreateTemp("", "later")
+	if err != nil {
+		panic(err)
+	}
+	defer os.Remove(f.Name())
+	defer f.Close()
+	for now := time.Now(); ; time.Sleep(time.Millisecond) {
+		_, err := f.WriteAt([]byte{1}, 0)
+		fi, err2 := f.Stat()
+		if err := errors.Join(err, err2); err != nil {
+			panic(err)
+		}
+		if fi.ModTime().Sub(now) > 2*time.Millisecond {
+			return
+		}
+	}
+}
 
 type m = map[string]string
 

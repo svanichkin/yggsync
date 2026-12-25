@@ -121,8 +121,11 @@ func (f *Folder) ours(name string) bool {
 // native is what the file has. f.mu is held.
 func (f *Folder) native(r *os.Root, key string, fi fs.FileInfo) (map[string][]byte, error) {
 	s := realStamp(fi)
-	if c, ok := f.attrsAt[key]; ok && f.attrsShow && c.stamp == s && !fi.IsDir() && !recent(fi) {
+	if c, ok := f.attrsAt[key]; ok && f.attrsShow && c.stamp == s && !fi.IsDir() {
 		return c.all, nil
+	}
+	if recent(fi) {
+		s = "" // read again the next time
 	}
 	h, err := r.Open(f.at(key))
 	if err != nil {
@@ -631,6 +634,42 @@ func (f *Folder) private(key string, fi fs.FileInfo) bool {
 func (f *Folder) closed(key string) {
 	if f.ours(attrPrivate) && !hidden(key) && !f.state.Early[key] {
 		f.hold(key, attrPrivate, held{Not: true, Has: true})
+	}
+}
+
+// closing notes on the disk that a file or folder is to be there closed, before it
+// is, until the state is written (flush): killed in between, this device would tell
+// the others to close theirs. f.mu is held.
+func (f *Folder) closing(r *os.Root, key string) error {
+	if !f.ours(attrPrivate) || hidden(key) {
+		return nil
+	}
+	w, err := r.OpenFile(closingFile, os.O_WRONLY|os.O_CREATE|os.O_APPEND, 0o600)
+	if err != nil {
+		return err
+	}
+	b, _ := json.Marshal(closingLine{f.state.Nth, key})
+	_, err = w.Write(append(b, '\n'))
+	f.dirty, f.noted = true, true
+	return errors.Join(err, w.Close())
+}
+
+// closingLine: Nth is of the state it is written after: one written since has it.
+type closingLine struct {
+	Nth uint64 `json:"nth"`
+	Key string `json:"key"`
+}
+
+// killed takes what closing noted, and flush had not.
+func (f *Folder) killed(b []byte) {
+	for line := range bytes.Lines(b) {
+		var l closingLine
+		if json.Unmarshal(line, &l) != nil || l.Nth != f.state.Nth { // cut short: the file was not made yet
+			continue
+		}
+		if f.noted = true; f.state.Held[l.Key][attrPrivate].Value == nil {
+			f.hold(l.Key, attrPrivate, held{Not: true, Has: true})
+		}
 	}
 }
 

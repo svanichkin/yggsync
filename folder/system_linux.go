@@ -21,6 +21,16 @@ func changedAt(fi fs.FileInfo) time.Time {
 	return time.Unix(t.Unix())
 }
 
+// fileNow is the clock the times of files are taken from. It goes by steps, and on a
+// busy machine is late by more than one.
+func fileNow() time.Time {
+	var t unix.Timespec
+	if unix.ClockGettime(unix.CLOCK_REALTIME_COARSE, &t) != nil {
+		return time.Now()
+	}
+	return time.Unix(t.Unix())
+}
+
 func syncSoft(h *os.File) error { return h.Sync() }
 
 func clone(r *os.Root, src *os.File, name string) error {

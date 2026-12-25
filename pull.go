@@ -249,14 +249,14 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error
 		if r.Version[c.idx.writer] > max(ours, c.idx.forgot) && (l != nil || !r.Deleted) && !c.idx.begun {
 			n.restoredLocked(c)
 		}
-		err := n.lookLocked(c, r.Key, false)
+		err := n.lookLocked(ctx, c, r.Key, false)
 		l = c.idx.entries[r.Key]
 		if errors.Is(err, errWaits) {
 			if o := l.Version.compare(r.Version); o == newer || o == equal {
 				c.unlock()
 				return nil // nothing new to settle it with
 			}
-			err = n.lookNowLocked(c, r.Key)
+			err = n.lookNowLocked(ctx, c, r.Key)
 			l = c.idx.entries[r.Key]
 		}
 		if r.Deleted && (l == nil || l.Deleted) && (errors.Is(err, ErrIgnored) || errors.Is(err, ErrRefused)) {
@@ -480,7 +480,7 @@ func (n *Node) copyLocked(c *collection, l *entry, r *Record, got Staged, mine b
 		if key = k; len(key) > maxKey || !utf8.ValidString(key) {
 			return ErrRefused
 		}
-		if err := n.lookNowLocked(c, key); err != nil {
+		if err := n.lookNowLocked(c.uses.ctx, c, key); err != nil {
 			return err
 		}
 		e := c.idx.entries[key]
@@ -512,7 +512,7 @@ func (n *Node) copyLocked(c *collection, l *entry, r *Record, got Staged, mine b
 	if _, err := c.src.Put(it, sectionOf(from, lost.Size), stamp); err != nil {
 		return err
 	}
-	return n.lookNowLocked(c, key)
+	return n.lookNowLocked(c.uses.ctx, c, key)
 }
 
 // from is where a block is on this device: in which item, at what place.

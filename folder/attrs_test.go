@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/svanichkin/yggsync/sourcetest"
 )
@@ -95,6 +96,8 @@ func TestAttrsQuiet(t *testing.T) {
 	t.Parallel()
 	a, b := two(t, Options{})
 	a.write("f", "f")
+	meet(t, a, b)
+	time.Sleep(2 * timeStep) // one changed just now is read once more
 	meet(t, a, b)
 	x, _ := b.n.Item("docs", "f")
 	a.setAttr("f", tag, "red")

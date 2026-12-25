@@ -92,6 +92,20 @@ func two(t *testing.T, o Options) (a, b *device) {
 	return all[0], all[1]
 }
 
+// later is for the next file written to be of a later time: those go by steps, and are
+// behind the clock (by 25 ms on a busy Linux).
+func later() {
+	f := must2(os.CreateTemp("", "later"))
+	defer os.Remove(f.Name())
+	defer f.Close()
+	for now := time.Now(); ; time.Sleep(time.Millisecond) {
+		must2(f.WriteAt([]byte{1}, 0))
+		if must2(f.Stat()).ModTime().Sub(now) > 2*time.Millisecond {
+			return
+		}
+	}
+}
+
 func (d *device) path(p string) string { return filepath.Join(d.dir, filepath.FromSlash(p)) }
 
 func (d *device) write(p, data string) {
@@ -219,6 +233,8 @@ func TestQuiet(t *testing.T) {
 	a, b := two(t, Options{})
 	a.write("d/a.txt", "a")
 	meet(t, a, b)
+	time.Sleep(2 * timeStep) // one changed just now is read once more
+	meet(t, a, b)
 	x, _ := a.n.Item("docs", "d/a.txt")
 	y, _ := b.n.Item("docs", "d/a.txt")
 	for range 3 {
@@ -259,7 +275,7 @@ func TestFolderDeletedAndUsed(t *testing.T) {
 	a.write("d/1", "1")
 	meet(t, a, b)
 	must(t, os.RemoveAll(a.path("d")))
-	time.Sleep(5 * time.Millisecond)
+	later()
 	b.write("d/new", "new")
 	meet(t, a, b)
 	meet(t, a, b)
@@ -642,6 +658,8 @@ func TestDamaged(t *testing.T) {
 	a, b := two(t, Options{})
 	a.write("f.bin", "whole")
 	meet(t, a, b)
+	time.Sleep(2 * timeStep)
+	b.scan() // it is known what it is: no change of this very moment
 	was := must2(content{b.Folder}.Stat("f.bin"))
 	b.write("f.bin", "whale")
 	b.mu.Lock()

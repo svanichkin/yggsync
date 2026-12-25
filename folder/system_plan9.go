@@ -38,6 +38,8 @@ func systemID(fi fs.FileInfo) string {
 
 func changedAt(fi fs.FileInfo) time.Time { return fi.ModTime() }
 
+func fileNow() time.Time { return time.Now() }
+
 func space(string) (free, total uint64, err error) { return 0, 0, errors.ErrUnsupported }
 
 func syncSoft(h *os.File) error { return h.Sync() }

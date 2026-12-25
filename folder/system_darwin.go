@@ -21,6 +21,8 @@ func changedAt(fi fs.FileInfo) time.Time {
 	return time.Unix(t.Sec, t.Nsec)
 }
 
+func fileNow() time.Time { return time.Now() }
+
 // syncSoft gives the file to the disk; syncAll has the disk write it down, once
 // for many.
 func syncSoft(h *os.File) error { return unix.Fsync(int(h.Fd())) }

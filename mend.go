@@ -94,7 +94,7 @@ func pause(ctx context.Context, d time.Duration) error {
 // probe looks whether an item is whole. While that cannot be told, one known as
 // damaged stays so.
 func (n *Node) probe(c *collection, key string) {
-	_, done, err := c.uses.enter(context.Background())
+	ctx, done, err := c.uses.enter(context.Background())
 	if err != nil {
 		return
 	}
@@ -105,11 +105,11 @@ func (n *Node) probe(c *collection, key string) {
 	if e == nil || e.Deleted || e.Ignored {
 		return
 	}
-	err = n.sound(c, e)
+	err = n.sound(ctx, c, e)
 	bad := errors.Is(err, ErrDamaged)
 	switch {
 	case err == nil, bad:
-	case errors.Is(err, ErrChanged): // a Scan's to see
+	case errors.Is(err, ErrChanged), errors.Is(err, errClosed): // a Scan's to see
 		return
 	case errors.Is(err, ErrAway):
 		c.away.Store(true)
@@ -177,7 +177,7 @@ func (s *Session) mendOne(ctx context.Context, c *collection, key string) (err e
 	defer c.lockKey(key)()
 	n := s.node
 	c.mu.Lock()
-	err = n.lookNowLocked(c, key) // changed by the user since: it is whole
+	err = n.lookNowLocked(ctx, c, key) // changed by the user since: it is whole
 	e := c.idx.entries[key]
 	still := c.idx.lacks[key] == lackDamaged
 	c.unlock()
@@ -225,7 +225,7 @@ func (c *collection) write(it Item, f Content, old string) (string, error) {
 // sound is nil if the item is read and is what it was, ErrDamaged if it is not
 // though nothing says it was changed, ErrChanged if it was changed or deleted
 // since, and any other error if none of that can be told.
-func (n *Node) sound(c *collection, e *entry) error {
+func (n *Node) sound(ctx context.Context, c *collection, e *entry) error {
 	same := func() error {
 		it, err := c.src.Stat(e.Key)
 		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrIgnored) || errors.Is(err, ErrRefused) || err == nil && it.Stamp != e.Stamp {
@@ -240,14 +240,19 @@ func (n *Node) sound(c *collection, e *entry) error {
 	if err == nil {
 		defer f.Close()
 		var b []byte
-		if b, err = hashBlocks(sectionOf(f, e.Size), e.Size); err == nil && bytes.Equal(b, e.Blocks) {
+		if b, err = hashBlocks(until(ctx, sectionOf(f, e.Size)), e.Size); err == nil && bytes.Equal(b, e.Blocks) {
 			return nil
 		}
 		// Shorter than it was, or of other bytes. One that cannot be read may be
 		// whole.
 		if err == nil || errors.Is(err, io.EOF) {
-			err = errors.Join(ErrDamaged, err)
+			if err = errors.Join(ErrDamaged, err); unsettled(e.Stamp) {
+				err = ErrChanged // in the moment it was read, may be
+			}
 		}
+	}
+	if ctx.Err() != nil {
+		return c.uses.orClosed(ctx.Err())
 	}
 	if err := same(); err != nil { // changed as it was read, or gone
 		return err

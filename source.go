@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strings"
 )
 
 // Item is one thing a source holds: a file, a token, a card.
@@ -29,6 +30,14 @@ type Item struct {
 	// its time, size and inode). It stays on this device, is UTF-8 and never "".
 	Stamp string
 }
+
+// Unsettled is the end of a Stamp of an item changed just now, that may change once
+// more with no other time to tell it by (the times of files go by steps). The item is
+// read again at each look, though its Stamp is the same, until the source gives one
+// without it; and other bytes than were read are a change, not damage (Mend, Verify).
+const Unsettled = "~"
+
+func unsettled(stamp string) bool { return strings.HasSuffix(stamp, Unsettled) }
 
 // SameMeta is the Meta of an item whose source cannot tell it: it is as it
 // was. With a Meta after it, SameMeta+"x", it is that if it was, or else "": a

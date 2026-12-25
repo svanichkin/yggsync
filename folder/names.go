@@ -142,20 +142,18 @@ func (f *Folder) probe(r *os.Root) {
 	}
 	// Closed by this user's umask, or by the user? Of files that were here before it
 	// was noted (state.Private) it is not known: they stay as they are elsewhere.
-	if f.unsure = false; !f.state.Private {
-		name := tmpDir + "/put-umask"
-		w, err := r.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666)
-		if err != nil {
-			return
-		}
-		fi, err := w.Stat()
-		w.Close()
-		_ = r.Remove(name)
-		if err != nil {
-			return
-		}
-		f.unsure = fi.Mode()&0o077 == 0
+	name = tmpDir + "/put-umask"
+	if w, err = r.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666); err != nil {
+		return
 	}
+	fi, err := w.Stat()
+	w.Close()
+	_ = r.Remove(name)
+	if err != nil {
+		return
+	}
+	f.strict = fi.Mode()&0o077 == 0
+	f.unsure = f.strict && !f.state.Private
 	f.probed = true
 }
 
@@ -350,9 +348,20 @@ func (f *Folder) walk(ctx context.Context, r *os.Root) (*tree, error) {
 	return t, nil
 }
 
-// recent is of a file whose time is in whole seconds, as some disks keep it,
-// and changed just now: it may change again with no trace.
+// timeStep is longer than any system's: the times of files go by 4 ms on Linux
+// (10 at the most), by 16 on Windows.
+const timeStep = 20 * time.Millisecond
+
+// recent is of a file changed just now: within one step of the system's time, or
+// of the disk's (some keep whole seconds), it may change again with no trace.
 func recent(fi fs.FileInfo) bool {
-	d := time.Since(fi.ModTime())
-	return fi.ModTime().Nanosecond() == 0 && d < 2*time.Second && d > -2*time.Second
+	at := fi.ModTime()
+	if c := changedAt(fi); c.After(at) {
+		at = c
+	}
+	step := timeStep
+	if fi.ModTime().Nanosecond() == 0 {
+		step = 2 * time.Second
+	}
+	return fileNow().Sub(at).Abs() < step
 }

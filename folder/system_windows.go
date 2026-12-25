@@ -51,6 +51,8 @@ func systemID(fi fs.FileInfo) string { return systemStamp(fi) }
 
 func changedAt(fi fs.FileInfo) time.Time { return fi.ModTime() }
 
+func fileNow() time.Time { return time.Now() }
+
 func space(dir string) (free, total uint64, err error) {
 	name, err := windows.UTF16PtrFromString(dir)
 	if err != nil {

@@ -44,10 +44,27 @@ func (f *Folder) stamp(key string, fi fs.FileInfo) string {
 		}
 		delete(f.said, key)
 	}
-	if recent(fi) {
-		s += "~"
+	if f.fresh[key] == s {
+		return s + yggsync.Unsettled
+	}
+	if delete(f.fresh, key); recent(fi) {
+		f.fresh[key] = s
+		s += yggsync.Unsettled
 	}
 	return s
+}
+
+// settle is of what a Scan sees: changed just now when it was read, and not since
+// as far as can be told, it is to be read once more. Until then its stamp is as it
+// was: the others may take it meanwhile. f.mu is held.
+func (f *Folder) settle(key string, fi fs.FileInfo) {
+	if fi.IsDir() || recent(fi) {
+		return
+	}
+	delete(f.fresh, key)
+	if strings.HasSuffix(f.said[key].said, yggsync.Unsettled) {
+		delete(f.said, key)
+	}
 }
 
 // item is what is at key by fi. f.mu is held.
@@ -146,6 +163,7 @@ func (c content) List(ctx context.Context) ([]yggsync.Item, error) {
 			c.f.settled(k)
 		}
 	}
+	maps.DeleteFunc(c.f.fresh, func(k, _ string) bool { return t.info[k] == nil })
 	var out []yggsync.Item
 	for _, k := range slices.Backward(t.keys) { // what is in a folder before it
 		if t.info[k].IsDir() && c.f.passing(r, k) {
@@ -160,6 +178,7 @@ func (c content) List(ctx context.Context) ([]yggsync.Item, error) {
 			delete(c.f.state.Made, k)
 			c.f.dirty = true
 		}
+		c.f.settle(k, t.info[k])
 		out = append(out, c.f.item(k, t.info[k]))
 	}
 	return out, nil
@@ -321,6 +340,11 @@ func (f *Folder) place(r *os.Root, tmp string, it yggsync.Item, old string) (ygg
 		return yggsync.Item{}, err
 	}
 
+	if closed {
+		if err := f.closing(r, it.Key); err != nil {
+			return yggsync.Item{}, err
+		}
+	}
 	if fi == nil {
 		if _, err := r.Lstat(p); err == nil { // not to the letter
 			return yggsync.Item{}, fmt.Errorf("%s: a file whose name differs in case is there, and this disk takes them for one", it.Key)
@@ -356,6 +380,10 @@ func (f *Folder) place(r *os.Root, tmp string, it yggsync.Item, old string) (ygg
 	f.early(r, it.Key)
 	if fi, err = r.Lstat(p); err != nil {
 		return yggsync.Item{}, err
+	}
+	if it.Size > readAgain && fi.ModTime().Nanosecond() != 0 {
+		s := realStamp(fi)
+		f.said[it.Key] = twin{s, s}
 	}
 	got := f.item(it.Key, fi)
 	if f.noExec {
@@ -435,6 +463,9 @@ func (f *Folder) putDir(r *os.Root, it yggsync.Item, old string) (yggsync.Item, 
 	}
 	f.settled(it.Key)
 	if fi, err := r.Lstat(f.at(it.Key)); err == nil && it.Private && !f.noExec && fi.Mode()&0o077 != 0 {
+		if err := f.closing(r, it.Key); err != nil {
+			return yggsync.Item{}, err
+		}
 		if err := r.Chmod(f.at(it.Key), fi.Mode()&^0o077); err != nil {
 			return yggsync.Item{}, err
 		}
@@ -443,6 +474,10 @@ func (f *Folder) putDir(r *os.Root, it yggsync.Item, old string) (yggsync.Item, 
 	f.early(r, it.Key)
 	return f.item(it.Key, dirInfo{}), nil
 }
+
+// readAgain is the size of the longest file that is read once more after it was put
+// here, for it may have been changed in that very moment (recent).
+const readAgain = 1 << 20
 
 type dirInfo struct{ fs.FileInfo }
 
@@ -468,6 +503,11 @@ func (f *Folder) mkdirs(r *os.Root, key string) error {
 		return err
 	}
 	p := f.at(key)
+	if f.strict && !strings.HasPrefix(key, service) {
+		if err := f.closing(r, key); err != nil {
+			return err
+		}
+	}
 	if err := r.Mkdir(p, 0o777); err != nil {
 		if badName(err) {
 			err = fmt.Errorf("%w: %w", yggsync.ErrRefused, err)

@@ -244,3 +244,60 @@ func TestLoopReadAgain(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+// TestLoopOtherStamp: what waits is known by its content: with another stamp it waits
+// on, and a content of the user's goes at once, though the stamp be the same.
+func TestLoopOtherStamp(t *testing.T) {
+	setUnit(t, time.Hour)
+	waiting := func() (d, other *device, told *errs) {
+		a, b, told := loop(t, strings.ToUpper, strings.ToLower)
+		a.put("k", "One")
+		rounds(t, a, b, 60)
+		if b.turn("k") != nil && b.turn("k").wait != nil {
+			return b, a, told
+		}
+		if a.turn("k") == nil || a.turn("k").wait == nil {
+			t.Fatal("no loop")
+		}
+		return a, b, told
+	}
+	d, _, told := waiting()
+	quietly := func(d *device, data, stamp string) {
+		d.src.mu.Lock()
+		it := d.src.items["k"]
+		if data != "" {
+			it.data, it.Size = []byte(data), int64(len(data))
+		}
+		it.Stamp = stamp
+		d.src.items["k"] = it
+		d.src.mu.Unlock()
+	}
+	was, n := seq(d), told.loops()
+	for _, stamp := range []string{"w", "w" + Unsettled, "w" + Unsettled} {
+		quietly(d, "", stamp)
+		d.scan()
+		if seq(d) != was || told.loops() != n || d.turn("k").wait == nil {
+			t.Fatal("the same content no longer waits")
+		}
+	}
+	quietly(d, "of the user", "w"+Unsettled)
+	d.scan()
+	if seq(d) == was || d.turn("k") != nil {
+		t.Fatal("the user's waits")
+	}
+	// Changed back to what came, it waits for nothing.
+	d, other, _ := waiting()
+	was = seq(d)
+	quietly(d, strings.TrimPrefix(other.src.all()["k"], "|"), "back")
+	d.scan()
+	if seq(d) != was || d.turn("k") != nil {
+		t.Fatal("waits still", d.turn("k"))
+	}
+}
+
+func (d *device) turn(key string) *turns {
+	c := d.collection("c")
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.turns[key]
+}

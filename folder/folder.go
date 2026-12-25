@@ -38,12 +38,13 @@ import (
 )
 
 const (
-	service   = ".yggsync"
-	idFile    = service + "/id"
-	stateFile = service + "/state"
-	tmpDir    = service + "/tmp"
-	oldDir    = service + "/old"
-	conflicts = service + "/conflicts"
+	service     = ".yggsync"
+	idFile      = service + "/id"
+	stateFile   = service + "/state"
+	closingFile = service + "/closing" // see closing
+	tmpDir      = service + "/tmp"
+	oldDir      = service + "/old"
+	conflicts   = service + "/conflicts"
 
 	waitEvery = 5 * time.Second // for a disk not connected
 	partLife  = 7 * 24 * time.Hour
@@ -97,6 +98,7 @@ type Folder struct {
 	idFile atomic.Pointer[fs.FileInfo] // as it was read last
 	opts   Options
 	word   string
+	ctx    context.Context // ends with Close
 	stop   context.CancelFunc
 	lock   io.Closer
 	ended  sync.WaitGroup
@@ -120,12 +122,15 @@ type Folder struct {
 	noExec    bool              // it keeps no "executable"
 	doubles   bool              // macOS keeps attributes in files beside (isDouble)
 	attrsShow bool              // a change of an attribute shows in the stamp
+	strict    bool              // nobody else may read what this user makes (umask)
 	unsure    bool              // what is closed here may be so by this user's umask alone (state.Private)
 	sure      map[string]bool   // but of these paths it is known
+	noted     bool              // closing has noted something since the state was written
 	fitted    bool              // fit was done
 	disk      map[string]string // by key: where it is, when it is not at the key
 	exact     map[string]bool   // names seen on the disk to the letter (anyCase)
 	said      map[string]twin   // stamps our own changes made another
+	fresh     map[string]string // stamps of files read just after a change (recent)
 	awaited   map[string]bool   // files whose conflict came before the later version
 	copies    map[string]bool   // the keys of copies to be made here of a version that lost
 	taken     map[string]int64  // for the Resolver: the times of what other devices put here
@@ -150,6 +155,8 @@ type state struct {
 	None  map[string]bool            `json:"none,omitempty"`  // paths whose record is there, and is of no attributes
 	// Private: what is closed for this device alone is in Held. v0.0.6 did not note it.
 	Private bool `json:"private,omitempty"`
+	// Nth goes up with each state that has what closing had noted.
+	Nth uint64 `json:"nth,omitempty"`
 }
 
 func (s *state) init() {
@@ -206,7 +213,7 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 	}
 	f := &Folder{
 		node: n, name: name, dir: dir, opts: opts, word: opts.CopyWord, unsolved: make(chan struct{}, 1),
-		disk: map[string]string{}, exact: map[string]bool{}, said: map[string]twin{}, awaited: map[string]bool{}, taken: map[string]int64{}, copies: map[string]bool{}, sure: map[string]bool{},
+		disk: map[string]string{}, exact: map[string]bool{}, said: map[string]twin{}, fresh: map[string]string{}, awaited: map[string]bool{}, taken: map[string]int64{}, copies: map[string]bool{}, sure: map[string]bool{},
 		touched: map[string]bool{}, attrsAt: map[string]cachedAttrs{},
 	}
 	if f.word == "" {
@@ -229,7 +236,7 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 	case !anew:
 		f.id = string(was)
 		if there == f.id {
-			whole, err = f.load(os.ReadFile(filepath.Join(dir, filepath.FromSlash(stateFile))))
+			whole, err = f.load(func(name string) ([]byte, error) { return os.ReadFile(filepath.Join(dir, filepath.FromSlash(name))) })
 		} else {
 			whole = true // of its state open sees, when it is back
 		}
@@ -295,7 +302,7 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 		n.Failed(name, "", noLock)
 	}
 	ctx, stop := context.WithCancel(context.Background())
-	f.stop = stop
+	f.ctx, f.stop = ctx, stop
 	f.close = sync.OnceValue(func() error {
 		f.useMu.Lock()
 		f.over = true
@@ -360,8 +367,13 @@ func readID(dir string) (string, error) {
 	return string(b), err
 }
 
-// load takes the state as it was read; whole: it was there.
-func (f *Folder) load(b []byte, err error) (whole bool, _ error) {
+// load reads the state; whole: it was there.
+func (f *Folder) load(read func(name string) ([]byte, error)) (whole bool, _ error) {
+	b, err := read(stateFile)
+	c, err2 := read(closingFile)
+	if err2 != nil && !errors.Is(err2, fs.ErrNotExist) {
+		return false, err2
+	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false, err
 	}
@@ -370,6 +382,7 @@ func (f *Folder) load(b []byte, err error) (whole bool, _ error) {
 		f.state = state{}
 	}
 	f.state.init()
+	f.killed(c)
 	f.loaded.Store(true)
 	return whole, nil
 }
@@ -385,11 +398,9 @@ func (f *Folder) loadLate(r *os.Root) error {
 	if f.loaded.Load() {
 		return nil
 	}
-	b, err := r.ReadFile(stateFile)
-	if err == nil || errors.Is(err, fs.ErrNotExist) {
-		f.stateLost.Store(err != nil || !json.Valid(b))
-	}
-	_, err = f.load(b, err)
+	lost := f.stateLost.Swap(true) // nobody is to see it as whole before it is known
+	whole, err := f.load(r.ReadFile)
+	f.stateLost.Store(err == nil && !whole || err != nil && lost)
 	return err
 }
 
@@ -503,7 +514,13 @@ func (f *Folder) Scan(ctx context.Context) error {
 		return err
 	}
 	defer done()
-	return f.scan(ctx)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	defer context.AfterFunc(f.ctx, cancel)() // Close does not wait for all of it
+	if err = f.scan(ctx); err != nil && f.ctx.Err() != nil {
+		return ErrClosed
+	}
+	return err
 }
 
 func (f *Folder) scan(ctx context.Context) error {
@@ -626,6 +643,10 @@ func (f *Folder) flush() error {
 	}
 	defer r.Close()
 	if f.dirty {
+		if f.noted {
+			f.state.Nth++
+			f.noted = false
+		}
 		b, err := json.Marshal(f.state)
 		if err != nil {
 			return err
@@ -640,6 +661,9 @@ func (f *Folder) flush() error {
 			return err
 		}
 		if err := r.Rename(tmp, stateFile); err != nil {
+			return err
+		}
+		if err := r.Remove(closingFile); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
 		}
 		f.touched[service] = true

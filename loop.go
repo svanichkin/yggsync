@@ -30,7 +30,8 @@ type turns struct {
 	gave    []string // the ids of the last contents it was changed to
 
 	seq   uint64      // of the entry the change was found over
-	stamp string      // the change that waits
+	id    string      // of the content that waits
+	stamp string      // and its stamp
 	wait  *time.Timer // nil: it does not
 }
 
@@ -41,11 +42,7 @@ func (c *collection) waitsLocked(e *entry, stamp string) bool {
 	if t == nil || t.wait == nil || t.seq != e.Seq {
 		return false
 	}
-	if t.stamp == stamp {
-		return true
-	}
-	c.stillLocked(e.Key)
-	return false
+	return t.stamp == stamp // else what it is, loopsLocked sees
 }
 
 // loopsLocked counts a change to stamp, of content id, found over e, and
@@ -53,6 +50,13 @@ func (c *collection) waitsLocked(e *entry, stamp string) bool {
 func (n *Node) loopsLocked(c *collection, e *entry, id, stamp string) bool {
 	t := c.turns[e.Key]
 	if t != nil && t.seq == e.Seq {
+		if t.wait != nil && t.id == id { // the same one, by another stamp
+			t.stamp = stamp
+			return true
+		}
+		if t.wait != nil { // another one: the user's
+			c.stillLocked(e.Key)
+		}
 		return false // it has waited
 	}
 	if e.Own || e.Marked == 0 || n.now().Sub(time.UnixMilli(e.Marked)) > loopSoon {
@@ -64,7 +68,7 @@ func (n *Node) loopsLocked(c *collection, e *entry, id, stamp string) bool {
 		c.turns[e.Key] = t
 	}
 	t.stop()
-	t.seq, t.stamp = e.Seq, stamp
+	t.seq, t.id, t.stamp = e.Seq, id, stamp
 	if t.n++; slices.Contains(t.gave, id) {
 		t.same++
 	} else {

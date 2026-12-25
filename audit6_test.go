@@ -3,7 +3,11 @@ package yggsync
 import (
 	"crypto/ed25519"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -159,5 +163,80 @@ func TestEpochToCome(t *testing.T) {
 	mustMeet(t, d, c)
 	if has().Epoch != x.epoch {
 		t.Fatal(has())
+	}
+}
+
+// Of an item read in the moment of its change, other bytes are no damage.
+func TestUnsettledIsNoDamage(t *testing.T) {
+	a := newDevice(t, "A", Options{})
+	for _, end := range []string{"", Unsettled} {
+		a.put("x"+end, "one")
+		a.src.mu.Lock()
+		it := a.src.items["x"+end]
+		it.data = []byte("two")
+		a.src.items["x"+end] = it
+		a.src.mu.Unlock()
+		e := a.collection("c").idx.entries["x"+end]
+		e.Stamp += end
+		a.src.mu.Lock()
+		it.Stamp = e.Stamp
+		a.src.items["x"+end] = it
+		a.src.mu.Unlock()
+		err := a.Verify(t.Context())
+		if errors.Is(err, ErrDamaged) != (end == "") {
+			t.Fatal(end, err)
+		}
+		a.src.delete("x" + end)
+		a.scan()
+	}
+}
+
+// Changed twice in a moment, an item has the same Stamp: the second change is seen
+// by the next look all the same, and what comes from another device is not put over it.
+func TestUnsettledIsReadAgain(t *testing.T) {
+	quietly := func(d *device, data string) {
+		stamp := "9" + Unsettled
+		d.src.mu.Lock()
+		it := d.src.items["x"]
+		it.data, it.Size, it.Stamp = []byte(data), int64(len(data)), stamp
+		d.src.items["x"] = it
+		d.src.mu.Unlock()
+	}
+	a, b := newDevice(t, "A", Options{}), newDevice(t, "B", Options{})
+	a.put("x", "zero")
+	mustMeet(t, a, b)
+	quietly(a, "one")
+	a.scan()
+	entry := func() *entry { return a.collection("c").idx.entries["x"] }
+	was := entry().Seq
+	a.scan()
+	c := a.collection("c")
+	c.mu.Lock()
+	lines := c.idx.lines
+	err := a.lookLocked(t.Context(), c, "x", false)
+	noted := c.idx.lines - lines
+	c.unlock()
+	if err != nil || entry().Seq != was || noted != 0 {
+		t.Fatal("the same bytes are told of, or written down, anew: ", err, noted)
+	}
+	quietly(a, "two")
+	a.scan()
+	if entry().Seq == was {
+		t.Fatal("the second change is not seen")
+	}
+	// And with no Scan in between.
+	mustMeet(t, a, b)
+	quietly(a, "one")
+	a.scan()
+	mustMeet(t, a, b)
+	quietly(a, "two")
+	b.put("x", "six")
+	mustMeet(t, a, b)
+	mustMeet(t, a, b)
+	for _, d := range []*device{a, b} {
+		all := strings.Join(slices.Collect(maps.Values(d.src.all())), " ")
+		if !strings.Contains(all, "two") || !strings.Contains(all, "six") {
+			t.Fatal(d.name, all)
+		}
 	}
 }

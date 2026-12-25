@@ -603,7 +603,7 @@ func (n *Node) Scan(ctx context.Context, name string) (err error) {
 		return err
 	}
 	if err != nil {
-		if !c.uses.ended() {
+		if ctx.Err() == nil {
 			n.failed(c, "", err)
 		}
 		return err
@@ -616,7 +616,7 @@ func (n *Node) Scan(ctx context.Context, name string) (err error) {
 	var look []string // listed or known, and not as known
 	c.mu.Lock()
 	for k, s := range there {
-		if e := c.idx.entries[k]; e == nil || e.Deleted || e.Ignored || e.Stamp != s {
+		if e := c.idx.entries[k]; e == nil || e.Deleted || e.Ignored || e.Stamp != s || unsettled(s) {
 			look = append(look, k)
 		}
 	}
@@ -708,8 +708,8 @@ func (n *Node) look(ctx context.Context, c *collection, keys []string, told bool
 			errs = append(errs, ctx.Err())
 			break
 		}
-		err := n.lookLocked(c, k, told)
-		if errors.Is(err, errClosed) || errors.Is(err, ErrAway) {
+		err := n.lookLocked(ctx, c, k, told)
+		if err != nil && ctx.Err() != nil || errors.Is(err, errClosed) || errors.Is(err, ErrAway) {
 			errs = append(errs, err)
 			break
 		}
@@ -737,7 +737,7 @@ func (n *Node) look(ctx context.Context, c *collection, keys []string, told bool
 // lookLocked brings the index up to what the source has of key. An item
 // being written just now stays as it was: its writer's end is a change too.
 // errWaits: what was changed is not to be told of yet (ErrLoop).
-func (n *Node) lookLocked(c *collection, key string, told bool) error {
+func (n *Node) lookLocked(ctx context.Context, c *collection, key string, told bool) error {
 	if c.closed {
 		return errClosed
 	}
@@ -777,7 +777,7 @@ func (n *Node) lookLocked(c *collection, key string, told bool) error {
 	if err != nil {
 		return err
 	}
-	if e != nil && !e.Deleted && e.Stamp == it.Stamp {
+	if e != nil && !e.Deleted && e.Stamp == it.Stamp && !unsettled(it.Stamp) {
 		if e.Ignored {
 			same := *e
 			same.Ignored = false
@@ -785,7 +785,7 @@ func (n *Node) lookLocked(c *collection, key string, told bool) error {
 		}
 		return nil
 	}
-	if e != nil && c.waitsLocked(e, it.Stamp) {
+	if e != nil && !unsettled(it.Stamp) && c.waitsLocked(e, it.Stamp) {
 		return errWaits
 	}
 	if only, ok := strings.CutPrefix(it.Meta, SameMeta); ok {
@@ -800,7 +800,10 @@ func (n *Node) lookLocked(c *collection, key string, told bool) error {
 	f, err := c.src.Open(key)
 	if err == nil {
 		defer f.Close()
-		blocks, err = hashBlocks(sectionOf(f, it.Size), it.Size)
+		blocks, err = hashBlocks(until(ctx, sectionOf(f, it.Size)), it.Size)
+	}
+	if ctx.Err() != nil {
+		return c.uses.orClosed(ctx.Err())
 	}
 	if !errors.Is(err, ErrAway) {
 		// It may have been changed under our eyes, or be gone: Open alone does
@@ -836,9 +839,14 @@ func (n *Node) lookLocked(c *collection, key string, told bool) error {
 		}
 	}
 	if e != nil && e.id() == r.id() { // only touched
+		if t := c.turns[key]; t != nil && t.wait != nil { // changed back
+			c.stillLocked(key)
+		}
 		same := *e
 		same.Stamp, same.Ignored, same.Private = it.Stamp, false, it.Private
-		c.idx.set(same, e.Ignored)
+		if e.Ignored || same.Stamp != e.Stamp || same.Private != e.Private {
+			c.idx.set(same, e.Ignored)
+		}
 		return nil
 	}
 	if e != nil {
@@ -885,11 +893,11 @@ func (n *Node) setLocked(c *collection, e entry, from Content) error {
 var errWaits = errors.New("yggsync: the change waits")
 
 // lookNowLocked is lookLocked, and nothing waits.
-func (n *Node) lookNowLocked(c *collection, key string) error {
-	err := n.lookLocked(c, key, false)
+func (n *Node) lookNowLocked(ctx context.Context, c *collection, key string) error {
+	err := n.lookLocked(ctx, c, key, false)
 	if errors.Is(err, errWaits) {
 		c.goLocked(key)
-		err = n.lookLocked(c, key, false)
+		err = n.lookLocked(ctx, c, key, false)
 	}
 	return err
 }

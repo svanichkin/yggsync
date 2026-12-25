@@ -8,7 +8,6 @@ import (
 	"strings"
 	"syscall"
 	"testing"
-	"time"
 )
 
 func (d *device) mode(p string) fs.FileMode {
@@ -127,7 +126,7 @@ func TestPrivateCopies(t *testing.T) {
 		meet(t, a, b)
 		a.secret("key", "2")
 		a.scan()
-		time.Sleep(20 * time.Millisecond)
+		later()
 		b.secret("key", "33")
 		meet(t, a, b)
 		meet(t, a, b)
