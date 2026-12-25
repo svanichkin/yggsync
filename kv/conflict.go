@@ -183,7 +183,11 @@ func (s *Store) resolve(c Unresolved, a Answer, as func() error) error {
 	if err != nil {
 		return err
 	}
-	return s.node.Changed(context.Background(), s.name, name, c.at)
+	err = s.node.Changed(context.Background(), s.name, name, c.at)
+	if err != nil {
+		s.again(name, c.at)
+	}
+	return err
 }
 
 // solve has the Resolver answer what waits.

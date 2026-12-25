@@ -354,10 +354,14 @@ func TestDevicesGone(t *testing.T) {
 	a.open()
 	tmp := filepath.Join(a.cfg.Dir, "device.json.new")
 	ok(t, os.MkdirAll(filepath.Join(tmp, "in the way"), 0o700))
-	if a.Add(b.Address()) == nil || !a.self.Lost {
-		t.Fatal("added, and not saved")
+	if a.SetDevices(b.Address()) == nil || !a.self.Lost || len(a.Devices()) != 0 {
+		t.Fatal("set, and not saved")
 	}
 	ok(t, os.RemoveAll(tmp), a.Add(b.Address()), a.Trim())
+	if got := len(events(t, a)); got != was { // are there more?
+		t.Fatalf("%d entries, not %d", got, was)
+	}
+	ok(t, a.SetDevices(b.Address()), a.Trim())
 	if got := len(events(t, a)); got != was-1 { // B has the first
 		t.Fatalf("%d entries, not %d", got, was-1)
 	}

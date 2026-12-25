@@ -129,5 +129,6 @@ In `Config.Dir`, readable by the user alone:
 | `index/` | a file for each collection: lines of JSON, only added to, now and then written anew |
 | `journal.jsonl` | the history: `{"event": …, "sig": …}`; an event has the SHA-256 of the one before |
 | `base/` | contents to merge from, only with a merge function |
+| `kv/` | keys told of that a store could not show yet |
 | `lock` | held while the node is open |
 | `tmp/` | downloads not finished, dropped after 7 days |

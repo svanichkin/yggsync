@@ -69,7 +69,10 @@ The package keeps no values of its own. Values are up to 1 MiB each and come one
 what must change together is to be one value. A store that is empty when it is
 shared, and was not before, is taken for lost and filled from the others. If it
 had something before and cannot list its keys now (it is locked, or away),
-`kv.Share` returns the error and shares nothing: call it again later.
+`kv.Share` returns the error and shares nothing: call it again later. Tell
+`Changed` of every key you delete: a store whose keys were all told of is empty,
+not lost. An error from `s.Close` may mean that some of them could not be looked
+at yet; the next `kv.Share` does it.
 
 **Rows here, files there.** Devices may keep one collection in different ways:
 a folder on one, a database on another. `kv.Form` turns a row into the file and
@@ -96,7 +99,8 @@ d.Edit(0, 0, "milk\n")        // typed here
 for _, e := range d.Take() { … } // typed elsewhere
 ```
 
-There are no conflicts: edits made apart come together.
+There are no conflicts: edits made apart come together. If `Close` of the texts
+fails, call it again: it is nil when everything is on the disk.
 
 **Conflicts** in `folder` and `kv`. The later version takes the place at once;
 `Options.Conflict` says what becomes of the earlier one:
@@ -140,6 +144,7 @@ the same error.
 | | |
 | --- | --- |
 | `Add`, `Remove`, `Devices` | the other devices, by Yggdrasil address; remembered |
+| `SetDevices` | the whole list at once; needed after `device.json` was lost, before old history is trimmed again |
 | `Share` | a collection and how its conflicts are settled |
 | `Unshare` | end the sharing for now: the source is not used any more, the history waits for the other devices |
 | `Forget` | give up a collection for good, after `Unshare`; for a folder, `folder.Forget` |
@@ -165,7 +170,9 @@ deletion.
 `Behind`, that it lacks something that is here.
 
 **Errors.** `ErrNoYggdrasil` from `Open`: no `Network` given and no Yggdrasil
-on the computer. `ErrDamaged` from `Verify`: an item's bytes are not those that
+on the computer. `ErrKeyLost` from `Open`: the folder has a device's history and
+not its key. Put `device.json` back, or open a new folder as another device.
+`ErrDamaged` from `Verify`: an item's bytes are not those that
 were signed. `ErrInUse`: the program runs twice. `ErrLoop`: an item is changed
 back and forth by itself, by a source or another program; its change waits,
 longer each time, and a new one made here goes at once. `ErrClosed`: the node

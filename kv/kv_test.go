@@ -215,7 +215,9 @@ func TestErrors(t *testing.T) {
 			t.Fatal("a key that cannot be read is taken for one deleted: ", got)
 		}
 		b.Changed("k")
-		must(t, b.Close())
+		if got := b.Close(); !errors.Is(got, err) {
+			t.Fatal("what was told of is not taken, and Close is silent: ", got)
+		}
 		if _, got := Share(b.n, "test", b.app, Options{}); !errors.Is(got, err) {
 			t.Fatal("whether it is lost, nobody knows: ", got)
 		}

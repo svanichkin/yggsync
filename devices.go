@@ -23,12 +23,27 @@ type self struct {
 	Keys    map[string][]known `json:"keys"` // by address
 	// Forgotten are the collections given up (Forget) that the journal has yet.
 	Forgotten []string `json:"forgotten,omitempty"`
-	// Lost: the file was gone, and the devices with it. Until one is added none
-	// says that it has the history.
+	// Lost: the file was gone, and the devices with it. Until the app says which
+	// they are (SetDevices), nobody knows whom the history waits for.
 	Lost bool `json:"lost,omitempty"`
 }
 
-var errLost = errors.New("device.json was gone: the devices are to be added again (Add), and until then no history is trimmed")
+var errLost = errors.New("device.json was gone, and the list of the devices with it: until all of it is given again (SetDevices) no history is trimmed")
+
+// ErrKeyLost is Open's: Config.Dir has the history of a device, and not the key
+// it signed with: device.json is gone, or Config.Key was given before and is not
+// now. Nothing was changed: put the file back, or give the key. Without them this
+// is another device from now on: open it in a new folder.
+var ErrKeyLost = errors.New("yggsync: the key of this device is gone")
+
+// used is whether a node was here before.
+func used(dir string) bool {
+	if fi, err := os.Stat(filepath.Join(dir, "journal.jsonl")); err == nil && fi.Size() > 0 {
+		return true
+	}
+	files, _ := os.ReadDir(filepath.Join(dir, "index"))
+	return len(files) > 0
+}
 
 // known is a key a device signs with.
 type known struct {
@@ -42,8 +57,7 @@ func loadSelf(dir string) (self, error) {
 	s := self{Keys: map[string][]known{}}
 	b, err := os.ReadFile(filepath.Join(dir, "device.json"))
 	if errors.Is(err, fs.ErrNotExist) { // the first time, or lost
-		fi, err := os.Stat(filepath.Join(dir, "journal.jsonl"))
-		s.Lost = err == nil && fi.Size() > 0
+		s.Lost = used(dir)
 		return s, nil
 	}
 	if err == nil {
@@ -94,12 +108,9 @@ func (n *Node) savedLocked() error {
 // it is looked for and answered. It is remembered. Each device is to be told
 // of all the others.
 func (n *Node) Add(address string) error {
-	a, ok := parse(address)
-	if !ok {
-		return fmt.Errorf("yggsync: %q is not a Yggdrasil address", address)
-	}
-	if a == n.address {
-		return errors.New("yggsync: it is this device's own address")
+	a, err := n.other(address)
+	if err != nil {
+		return err
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -109,15 +120,66 @@ func (n *Node) Add(address string) error {
 	if n.devices[a] {
 		return n.savedLocked()
 	}
-	was, lost := n.unsaved, n.self.Lost
-	n.devices[a], n.self.Lost = true, false
+	was := n.unsaved
+	n.devices[a] = true
 	if err := n.saveLocked(); err != nil {
 		delete(n.devices, a)
-		n.unsaved, n.self.Lost = was, lost
+		n.unsaved = was
 		return err
 	}
 	n.seek()
 	return nil
+}
+
+// SetDevices makes these all the others there are, at once: those new are as
+// after Add, those left out as after Remove. After an error those left out are
+// strangers all the same, and none is added. When the list was lost with
+// device.json (Config.OnError is told so), this alone has Trim work again: added
+// one by one, those still to be added would miss what is forgotten meanwhile.
+func (n *Node) SetDevices(addresses ...string) error {
+	all := map[string]bool{}
+	for _, address := range addresses {
+		a, err := n.other(address)
+		if err != nil {
+			return err
+		}
+		all[a] = true
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.closed {
+		return ErrClosed
+	}
+	was, lost, unsaved := n.devices, n.self.Lost, n.unsaved
+	if maps.Equal(all, was) && !lost {
+		return n.savedLocked()
+	}
+	stay := maps.Clone(was)
+	maps.DeleteFunc(stay, func(a string, _ bool) bool { return !all[a] })
+	n.devices, n.self.Lost = all, false
+	err := n.saveLocked()
+	if err != nil {
+		n.devices, n.self.Lost, n.unsaved = stay, lost, unsaved || len(stay) != len(was)
+	}
+	for s := range n.sessions {
+		if !n.devices[s.peer] {
+			s.Close()
+		}
+	}
+	n.seek()
+	return err
+}
+
+// other is the address of another device, as it is kept.
+func (n *Node) other(address string) (string, error) {
+	a, ok := parse(address)
+	if !ok {
+		return "", fmt.Errorf("yggsync: %q is not a Yggdrasil address", address)
+	}
+	if a == n.address {
+		return "", errors.New("yggsync: it is this device's own address")
+	}
+	return a, nil
 }
 
 // Remove makes it a stranger again: it gets nothing more, and no history

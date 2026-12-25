@@ -77,6 +77,10 @@ type Text struct {
 	stop   context.CancelFunc
 	ended  chan struct{}
 	closed bool
+
+	closing sync.Mutex // Close, one at a time
+	left    bool       // kv is closed
+	saved   bool       // all is in the store, and on the disk
 }
 
 // Share keeps the documents in store the same on all the devices that share
@@ -380,10 +384,16 @@ func (t *Text) write(ctx context.Context) {
 	}
 }
 
-// Close writes what is not written, and ends the sharing. After an error it may
-// be called again, to write what the store did not take. It does nothing to
-// documents shared since under the same name.
+// Close writes what is not written, and ends the sharing. After an error it is to
+// be called again, before the store is shared anew: it writes what the store did
+// not take, and is nil when all of the documents is on the disk (by the store's
+// Flush, if it has one). From then on it does nothing.
 func (t *Text) Close() error {
+	t.closing.Lock()
+	defer t.closing.Unlock()
+	if t.saved {
+		return nil
+	}
 	t.mu.Lock()
 	t.closed = true
 	docs := slices.Collect(maps.Values(t.docs))
@@ -394,7 +404,18 @@ func (t *Text) Close() error {
 	for _, d := range docs {
 		errs = append(errs, d.Close())
 	}
-	return errors.Join(append(errs, t.kv.Close())...)
+	// Its error is of what came of the first try: the next Share finds in the
+	// store what is written later.
+	if !t.left {
+		t.left = true
+		errs = append(errs, t.kv.Close())
+	}
+	saved := errors.Join(errs...)
+	if f, ok := t.store.(flusher); ok {
+		saved = errors.Join(saved, f.Flush())
+	}
+	t.saved = saved == nil
+	return saved
 }
 
 // Doc is a document open. Its text changes by its own methods alone: others'

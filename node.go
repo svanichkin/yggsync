@@ -298,6 +298,9 @@ func Open(cfg Config) (node *Node, err error) {
 	delete(n.devices, n.address)
 	if n.key == nil {
 		if len(me.Key) != ed25519.SeedSize {
+			if used(cfg.Dir) {
+				return nil, fmt.Errorf("%w: %s", ErrKeyLost, cfg.Dir)
+			}
 			_, k, err := ed25519.GenerateKey(nil)
 			if err != nil {
 				return nil, err
@@ -509,7 +512,7 @@ func (n *Node) Unsharer(name string) func() error {
 	if c := n.cols[name]; c != nil {
 		return c.finish
 	}
-	return func() error { return fmt.Errorf("yggsync: %q is not shared", name) }
+	return func() error { return n.notShared(name) }
 }
 
 // close ends the collection, when nothing uses its source.
@@ -545,6 +548,13 @@ func (n *Node) collection(name string) *collection {
 	return c
 }
 
+func (n *Node) notShared(name string) error {
+	if n.ctx.Err() != nil {
+		return ErrClosed
+	}
+	return fmt.Errorf("yggsync: %q is not shared", name)
+}
+
 func (n *Node) names() []string {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -574,7 +584,7 @@ func (n *Node) Failed(collection, key string, err error) {
 func (n *Node) Scan(ctx context.Context, name string) (err error) {
 	c := n.collection(name)
 	if c == nil {
-		return fmt.Errorf("yggsync: %q is not shared", name)
+		return n.notShared(name)
 	}
 	ctx, done, err := c.uses.enter(ctx)
 	if err != nil {
@@ -673,7 +683,7 @@ func (n *Node) wanted(c *collection, lacks []string) bool {
 func (n *Node) Changed(ctx context.Context, name string, keys ...string) error {
 	c := n.collection(name)
 	if c == nil {
-		return fmt.Errorf("yggsync: %q is not shared", name)
+		return n.notShared(name)
 	}
 	ctx, done, err := c.uses.enter(ctx)
 	if err != nil {

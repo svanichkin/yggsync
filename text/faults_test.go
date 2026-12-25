@@ -223,3 +223,77 @@ func TestClosedAgain(t *testing.T) {
 	}
 	must(t, two.Close())
 }
+
+// buffered is a store whose values are on the disk after Flush alone.
+type buffered struct {
+	*app
+	mu      sync.Mutex
+	no      error
+	flushes int
+	disk    string
+}
+
+func (s *buffered) Flush() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.flushes++
+	if s.no == nil {
+		s.disk = s.all()
+	}
+	return s.no
+}
+
+// TestCloseSaved: Close is nil when all is on the disk, and not before.
+func TestCloseSaved(t *testing.T) {
+	bad := errors.New("no")
+	for _, what := range []string{"Set", "Flush"} {
+		t.Run(what, func(t *testing.T) {
+			n := sourcetest.Node(t, "a")
+			s := &buffered{app: newApp()}
+			fail := func(err error) {
+				if what == "Set" {
+					s.app.mu.Lock()
+					defer s.app.mu.Unlock()
+					s.app.err = err
+				} else {
+					s.mu.Lock()
+					defer s.mu.Unlock()
+					s.no = err
+				}
+			}
+			x, err := Share(n, "test", s, Options{Every: time.Hour})
+			must(t, err)
+			d, err := x.Open("d")
+			must(t, err)
+			must(t, d.Set("text"))
+			fail(bad)
+			for range 2 {
+				if err := x.Close(); !errors.Is(err, bad) {
+					t.Fatal(err)
+				}
+			}
+			fail(nil)
+			got := make(chan error, 3)
+			for range cap(got) {
+				go func() { got <- x.Close() }()
+			}
+			for range cap(got) {
+				must(t, <-got)
+			}
+			if s.disk == "" || s.disk != s.all() {
+				t.Fatal("said to be saved, and is not")
+			}
+			was := s.flushes
+			must(t, x.Close())
+			if s.flushes != was {
+				t.Fatal("the store is used after the end")
+			}
+			y, err := Share(n, "test", s, Options{})
+			must(t, err)
+			if d, err = y.Open("d"); err != nil || d.String() != "text" {
+				t.Fatal(err)
+			}
+			must(t, y.Close())
+		})
+	}
+}

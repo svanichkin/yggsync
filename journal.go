@@ -295,7 +295,8 @@ func (n *Node) History() iter.Seq2[Event, error] {
 // items deleted. The device longest away (Status) holds it all until it
 // comes, to this device or another, or is taken out. So it is with a collection
 // that is not shared now, as when it was the last time, until it is given up
-// (Forget). Serve trims by itself.
+// (Forget). Serve trims by itself. With the list of the devices lost it does nothing
+// until all of it is given again (SetDevices).
 func (n *Node) Trim() error {
 	devices := n.Devices()
 	n.mu.Lock()
@@ -382,7 +383,7 @@ func (n *Node) Forget(name string) error {
 			return err
 		}
 	}
-	return errors.Join(n.clear("base", name), n.clear("tmp", name), ignore(os.Remove(n.indexPath(name)), fs.ErrNotExist))
+	return errors.Join(n.clear("base", name), n.clear("tmp", name), n.clear("kv", name), ignore(os.Remove(n.indexPath(name)), fs.ErrNotExist))
 }
 
 // markForgottenLocked notes in device.json that a collection was given up, or
