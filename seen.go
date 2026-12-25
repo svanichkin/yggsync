@@ -133,7 +133,7 @@ func (n *Node) remindedLocked(c *collection, s *Seen) {
 	}
 	if err := n.journal.has(s.Entry, s.Hash); err != nil {
 		c.reminded = true // told once: our next statement takes its place
-		n.failed(c, "", err)
+		c.failedLocked("", err)
 	}
 }
 
@@ -218,7 +218,7 @@ func (n *Node) Status(name string) []Status {
 		}
 		out = append(out, st)
 	}
-	c.mu.Unlock()
+	c.unlock()
 	slices.SortFunc(out, func(a, b Status) int {
 		return cmp.Or(a.Last.Compare(b.Last), cmp.Compare(a.Device, b.Device))
 	})
@@ -235,7 +235,7 @@ func (n *Node) Copies(name, key string) []string {
 	}
 	devices := n.Devices()
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.unlock()
 	e := c.idx.entries[key]
 	if e == nil || e.Deleted || e.Ignored {
 		return nil

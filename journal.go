@@ -302,7 +302,7 @@ func (n *Node) Trim() error {
 		c.mu.Lock()
 		have[name] = c.idx.had(devices...)
 		errs = append(errs, n.forgetLocked(c, have[name], before))
-		c.mu.Unlock()
+		c.unlock()
 	}
 	errs = append(errs, n.journal.trim(func(e *Event) bool {
 		h, shared := have[e.Change.Collection]

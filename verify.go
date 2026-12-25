@@ -14,8 +14,10 @@ var ErrDamaged = errors.New("yggsync: the item is damaged")
 
 // Verify reads all that is kept here and checks it: each item against its
 // hashes, each record's signature, and the journal. It mends nothing (Mend). What
-// was changed and not scanned yet is passed over. nil: all is as it should
-// be; else the errors joined, errors.Is(err, ErrDamaged) of an item.
+// was changed and not scanned yet is passed over. nil: all was read, and is as it
+// should be; else the errors joined, errors.Is(err, ErrDamaged) of an item
+// damaged. One that could not be read is an error too, with its collection and
+// key; a collection whose source is away is one error (ErrAway).
 func (n *Node) Verify(ctx context.Context) error {
 	var errs []error
 	for _, err := range n.History() {
@@ -33,13 +35,18 @@ func (n *Node) Verify(ctx context.Context) error {
 		for _, e := range c.idx.entries {
 			all = append(all, e)
 		}
-		c.mu.Unlock()
+		c.unlock()
 		slices.SortFunc(all, func(a, b *entry) int { return bytes.Compare([]byte(a.Key), []byte(b.Key)) })
 		for _, e := range all {
 			if ctx.Err() != nil {
 				return errors.Join(append(errs, ctx.Err())...)
 			}
-			if err := n.verify(c, e); err != nil {
+			err := n.verify(c, e)
+			if errors.Is(err, ErrAway) {
+				errs = append(errs, fmt.Errorf("%s: %w", name, err))
+				break
+			}
+			if err != nil {
 				errs = append(errs, fmt.Errorf("%s: %s: %w", name, e.Key, err))
 			}
 		}
@@ -51,8 +58,8 @@ func (n *Node) verify(c *collection, e *entry) error {
 	if err := e.check(n, c.name); err != nil {
 		return err
 	}
-	if e.Deleted {
+	if e.Deleted || e.Ignored {
 		return nil
 	}
-	return n.sound(c, e)
+	return ignore(n.sound(c, e), ErrChanged)
 }

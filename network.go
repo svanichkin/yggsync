@@ -166,6 +166,9 @@ func (n *Node) Serve(ctx context.Context) error {
 		var mu sync.Mutex
 		busy := map[string]bool{}
 		for {
+			n.mu.Lock()
+			_ = n.savedLocked() // Close tells
+			n.mu.Unlock()
 			for _, device := range n.away() {
 				mu.Lock()
 				already := busy[device]

@@ -54,7 +54,10 @@ func loop(t *testing.T, toA, toB func(string) string) (a, b *device, told *errs)
 	told = &errs{}
 	a, b = newDevice(t, "A", Options{Conflict: Newest}), newDevice(t, "B", Options{Conflict: Newest})
 	for d, to := range map[*device]func(string) string{a: toA, b: toB} {
-		d.cfg.OnError = told.add
+		d.cfg.OnError = func(name, key string, err error) {
+			d.Items(name) // as an app may
+			told.add(name, key, err)
+		}
 		d.as = func(m *memory) Source { return rewriting{m, to} }
 		d.restart()
 	}

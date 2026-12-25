@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math/rand/v2"
 	"slices"
 	"time"
@@ -42,7 +43,7 @@ func (n *Node) Mend(ctx context.Context, over time.Duration) error {
 					total += e.Size + 16<<10
 				}
 			}
-			c.mu.Unlock()
+			c.unlock()
 		}
 		slices.SortFunc(all, func(a, b one) int {
 			return cmp.Or(cmp.Compare(a.c.name, b.c.name), cmp.Compare(a.key, b.key))
@@ -89,18 +90,31 @@ func pause(ctx context.Context, d time.Duration) error {
 	}
 }
 
-// probe looks whether an item is whole.
+// probe looks whether an item is whole. While that cannot be told, one known as
+// damaged stays so.
 func (n *Node) probe(c *collection, key string) {
 	c.mu.Lock()
 	e := c.idx.entries[key]
-	c.mu.Unlock()
+	c.unlock()
 	if e == nil || e.Deleted || e.Ignored {
 		return
 	}
-	bad := errors.Is(n.sound(c, e), ErrDamaged)
+	err := n.sound(c, e)
+	bad := errors.Is(err, ErrDamaged)
+	switch {
+	case err == nil, bad:
+	case errors.Is(err, ErrChanged): // a Scan's to see
+		return
+	case errors.Is(err, ErrAway):
+		c.away.Store(true)
+		return
+	default:
+		n.failed(c, key, fmt.Errorf("not checked: %w", err))
+		return
+	}
 	c.mu.Lock()
 	if now := c.idx.entries[key]; c.closed || now == nil || now.Seq != e.Seq || now.Stamp != e.Stamp || (c.idx.lacks[key] == lackDamaged) == bad {
-		c.mu.Unlock()
+		c.unlock()
 		return // changed meanwhile, or nothing new
 	}
 	why := ""
@@ -108,8 +122,8 @@ func (n *Node) probe(c *collection, key string) {
 		why = lackDamaged
 	}
 	c.idx.lack(key, why)
-	err := c.idx.flush()
-	c.mu.Unlock()
+	err = c.idx.flush()
+	c.unlock()
 	if bad {
 		n.failed(c, key, errors.Join(ErrDamaged, err))
 		n.mu.Lock()
@@ -129,7 +143,7 @@ func (s *Session) mend(ctx context.Context, c *collection) error {
 			keys = append(keys, k)
 		}
 	}
-	c.mu.Unlock()
+	c.unlock()
 	var errs []error
 	for _, k := range slices.Sorted(slices.Values(keys)) {
 		err := s.mendOne(ctx, c, k)
@@ -150,7 +164,7 @@ func (s *Session) mendOne(ctx context.Context, c *collection, key string) error 
 	err := n.lookNowLocked(c, key) // changed by the user since: it is whole
 	e := c.idx.entries[key]
 	still := c.idx.lacks[key] == lackDamaged
-	c.mu.Unlock()
+	c.unlock()
 	if err != nil || !still || e == nil || e.Deleted {
 		return err
 	}
@@ -161,7 +175,7 @@ func (s *Session) mendOne(ctx context.Context, c *collection, key string) error 
 	defer f.Close()
 	c.mu.Lock()
 	if now := c.idx.entries[key]; now == nil || now.Seq != e.Seq || now.Stamp != e.Stamp {
-		c.mu.Unlock()
+		c.unlock()
 		return errors.Join(ErrChanged, f.Remove())
 	}
 	mended := *e
@@ -169,7 +183,7 @@ func (s *Session) mendOne(ctx context.Context, c *collection, key string) error 
 		c.idx.set(mended, false)
 		err = c.idx.flush()
 	}
-	c.mu.Unlock()
+	c.unlock()
 	if err == nil && n.cfg.OnChange != nil {
 		n.cfg.OnChange(c.name, key)
 	}
@@ -192,15 +206,19 @@ func (c *collection) write(it Item, f Content, old string) (string, error) {
 	return it.Stamp, err
 }
 
-// sound is an error if the item cannot be read, ErrDamaged if it is not what
-// it was. One changed since is as it should be.
+// sound is nil if the item is read and is what it was, ErrDamaged if it is not
+// though nothing says it was changed, ErrChanged if it was changed or deleted
+// since, and any other error if none of that can be told.
 func (n *Node) sound(c *collection, e *entry) error {
-	same := func() bool {
+	same := func() error {
 		it, err := c.src.Stat(e.Key)
-		return err == nil && it.Stamp == e.Stamp
+		if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrIgnored) || errors.Is(err, ErrRefused) || err == nil && it.Stamp != e.Stamp {
+			return ErrChanged
+		}
+		return err
 	}
-	if !same() {
-		return nil
+	if err := same(); err != nil {
+		return err
 	}
 	f, err := c.src.Open(e.Key)
 	if err == nil {
@@ -211,8 +229,8 @@ func (n *Node) sound(c *collection, e *entry) error {
 		}
 		err = errors.Join(ErrDamaged, err)
 	}
-	if !same() { // changed as it was read
-		return nil
+	if err := same(); err != nil { // changed as it was read, or gone
+		return err
 	}
 	return err
 }

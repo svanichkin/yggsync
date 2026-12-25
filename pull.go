@@ -30,7 +30,7 @@ func (s *Session) pull(ctx context.Context, c *collection) error {
 	c.mu.Lock()
 	at := c.idx.cursors[s.peer]
 	before, anew := c.idx.seq, c.idx.anew
-	c.mu.Unlock()
+	c.unlock()
 	var failures []error
 	var pageErr error
 	again := false
@@ -62,7 +62,7 @@ func (s *Session) pull(ctx context.Context, c *collection) error {
 				c.idx.setCursor(s.peer, at)
 				err = c.idx.flush()
 			}
-			c.mu.Unlock()
+			c.unlock()
 			if err != nil {
 				failures = append(failures, err)
 			}
@@ -80,7 +80,7 @@ func (s *Session) pull(ctx context.Context, c *collection) error {
 			tell := seenMsg{Collection: c.name, Seen: c.seenLocked()}
 			tell.Keys = s.node.keysOf(signers(nil, tell.Seen))
 			err = errors.Join(err, c.idx.flush())
-			c.mu.Unlock()
+			c.unlock()
 			if err != nil {
 				failures = append(failures, err)
 			} else {
@@ -97,7 +97,7 @@ func (s *Session) pull(ctx context.Context, c *collection) error {
 		err = errors.Join(s.node.journal.flush(), c.idx.flush())
 	}
 	news := c.idx.seq != before
-	c.mu.Unlock()
+	c.unlock()
 	if news {
 		s.node.tell(c)
 	}
@@ -181,7 +181,7 @@ func (s *Session) takeSome(ctx context.Context, c *collection, rs []*Record, qui
 
 func (c *collection) lack(key, why string) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.unlock()
 	if key != "" {
 		c.idx.lack(key, why)
 	}
@@ -190,7 +190,7 @@ func (c *collection) lack(key, why string) {
 // flushDue writes down what was taken, a batch at a time.
 func (n *Node) flushDue(c *collection) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.unlock()
 	if c.closed || !c.idx.due() {
 		return nil
 	}
@@ -225,7 +225,7 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) error {
 		l = c.idx.entries[r.Key]
 		if errors.Is(err, errWaits) {
 			if o := l.Version.compare(r.Version); o == newer || o == equal {
-				c.mu.Unlock()
+				c.unlock()
 				return nil // nothing new to settle it with
 			}
 			err = n.lookNowLocked(c, r.Key)
@@ -235,12 +235,12 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) error {
 			err = nil // there is nothing here: that it is deleted is to be known
 		}
 		if err != nil {
-			c.mu.Unlock()
+			c.unlock()
 			return err
 		}
 		done, changed, err := n.settleLocked(c, r, got, s.peer)
 		l = c.idx.entries[r.Key]
-		c.mu.Unlock()
+		c.unlock()
 		if changed && n.cfg.OnChange != nil {
 			n.cfg.OnChange(c.name, r.Key)
 		}
@@ -404,7 +404,7 @@ func (n *Node) mergeLocked(c *collection, l *entry, r *Record, e entry, got Stag
 	out, err := c.opts.Merge(l.Key, n.baseOf(c, l, r.Version), earlier, later)
 	if err != nil {
 		if !errors.Is(err, ErrUnmerged) {
-			n.failed(c, l.Key, fmt.Errorf("merging: %w", err))
+			c.failedLocked(l.Key, fmt.Errorf("merging: %w", err))
 		}
 		return false, false, nil
 	}
@@ -586,7 +586,7 @@ func (m *memPart) Remove() error        { return nil }
 func (s *Session) fetch(ctx context.Context, c *collection, r *Record, l *entry) (Staged, error) {
 	c.mu.Lock()
 	at := c.nearLocked(r, l)
-	c.mu.Unlock()
+	c.unlock()
 	f, err := s.node.stage(c, r, likest(at, r.Key))
 	if err != nil {
 		return nil, err

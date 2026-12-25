@@ -224,7 +224,13 @@ func (f *Folder) lost(r *os.Root, err error) error {
 type tree struct {
 	keys     []string
 	info     map[string]fs.FileInfo
-	problems []error
+	problems []problem
+}
+
+// problem is of what is on the disk and cannot be synced.
+type problem struct {
+	key string
+	err error
 }
 
 func (f *Folder) walk(ctx context.Context, r *os.Root) (*tree, error) {
@@ -265,11 +271,11 @@ func (f *Folder) walk(ctx context.Context, r *os.Root) (*tree, error) {
 				continue
 			}
 			if !ours && !allowed(k) {
-				t.problems = append(t.problems, fmt.Errorf("%q: %w: not a name for every device", p, yggsync.ErrRefused))
+				t.problems = append(t.problems, problem{k, fmt.Errorf("%q: %w: not a name for every device", p, yggsync.ErrRefused)})
 				continue
 			}
 			if _, twice := t.info[k]; twice {
-				t.problems = append(t.problems, fmt.Errorf("%q: another file of the same name is there, in another form of Unicode", p))
+				t.problems = append(t.problems, problem{k, fmt.Errorf("%q: another file of the same name is there, in another form of Unicode", p)})
 				continue
 			}
 			fi, err := r.Lstat(e.Name())
@@ -277,7 +283,7 @@ func (f *Folder) walk(ctx context.Context, r *os.Root) (*tree, error) {
 				continue
 			}
 			if err != nil {
-				t.problems = append(t.problems, err)
+				t.problems = append(t.problems, problem{k, err})
 				continue
 			}
 			if k != p {
@@ -304,7 +310,7 @@ func (f *Folder) walk(ctx context.Context, r *os.Root) (*tree, error) {
 			if err != nil && !errors.Is(err, fs.ErrNotExist) {
 				// What is known to be in it the core looks at one by one, and
 				// gets this error: nothing is taken for deleted.
-				t.problems = append(t.problems, fmt.Errorf("%s: %w", p, err))
+				t.problems = append(t.problems, problem{k, fmt.Errorf("%s: %w", p, err)})
 			}
 		}
 		return nil

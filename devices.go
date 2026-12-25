@@ -55,7 +55,20 @@ func (n *Node) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	return disk.Write(filepath.Join(n.cfg.Dir, "device.json"), b)
+	n.unsaved = true
+	if err := disk.Write(filepath.Join(n.cfg.Dir, "device.json"), b); err != nil {
+		return err
+	}
+	n.unsaved = false
+	return nil
+}
+
+// savedLocked is saveLocked, if it failed the last time.
+func (n *Node) savedLocked() error {
+	if !n.unsaved {
+		return nil
+	}
+	return n.saveLocked()
 }
 
 // Add makes the device at that Yggdrasil address one of ours: from now on
@@ -72,11 +85,13 @@ func (n *Node) Add(address string) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.devices[a] {
-		return nil
+		return n.savedLocked()
 	}
+	was := n.unsaved
 	n.devices[a] = true
 	if err := n.saveLocked(); err != nil {
 		delete(n.devices, a)
+		n.unsaved = was
 		return err
 	}
 	n.seek()
@@ -84,7 +99,9 @@ func (n *Node) Add(address string) error {
 }
 
 // Remove makes it a stranger again: it gets nothing more, and no history
-// waits for it. What it has, it keeps.
+// waits for it. What it has, it keeps. After an error it is a stranger all the
+// same, though not on the disk yet: that is tried again by Serve, by Close, and
+// by another Remove, which is nil only when it is there.
 func (n *Node) Remove(address string) error {
 	a, ok := parse(address)
 	if !ok {
@@ -93,7 +110,7 @@ func (n *Node) Remove(address string) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if !n.devices[a] {
-		return nil
+		return n.savedLocked()
 	}
 	delete(n.devices, a)
 	for s := range n.sessions {
@@ -158,7 +175,7 @@ func (n *Node) learn(address string, key []byte, met bool) error {
 	i := slices.IndexFunc(was, func(k known) bool { return bytes.Equal(k.Key, key) })
 	if i >= 0 && (was[i].Met || !met) || !met && (len(was) >= maxKeys || AddressOf(key) == address ||
 		slices.ContainsFunc(was, func(k known) bool { return AddressOf(k.Key) == address })) {
-		return nil
+		return n.savedLocked()
 	}
 	ks := slices.Clone(was)
 	if i >= 0 {

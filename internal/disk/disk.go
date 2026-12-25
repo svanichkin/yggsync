@@ -3,6 +3,7 @@ package disk
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -13,19 +14,34 @@ import (
 // ErrLocked: another program, or another part of this one, has the file.
 var ErrLocked = errors.New("in use")
 
+// ErrNoLock: there are no locks here. What is given with it keeps nobody out,
+// and is to be closed all the same.
+var ErrNoLock = errors.New("no locks")
+
 // LockUser is Lock by a name, for the programs of this user on this computer:
 // nothing is held open on the disk the name is of. Where there is no place for
-// it, it keeps nobody out.
+// it (ErrNoLock), it keeps nobody out.
 var LockUser = func(name string) (io.Closer, error) {
 	dir, err := os.UserCacheDir()
 	if err != nil {
 		dir = os.TempDir()
 	}
 	l, err := Lock(filepath.Join(dir, "yggsync", name+".lock"))
-	if err == nil || errors.Is(err, ErrLocked) {
-		return l, err
+	if l == nil && noPlace(err) {
+		return io.NopCloser(nil), fmt.Errorf("%w: %w", ErrNoLock, err)
 	}
-	return io.NopCloser(nil), nil
+	return l, err
+}
+
+// noPlace is of a system that lets the program keep no files where they
+// belong, not of one that is out of something for now.
+func noPlace(err error) bool {
+	for _, e := range append([]error{fs.ErrPermission, fs.ErrNotExist}, notThere...) {
+		if errors.Is(err, e) {
+			return true
+		}
+	}
+	return false
 }
 
 // Sync waits for the file to be on the disk (the simulations do without).

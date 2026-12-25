@@ -104,12 +104,18 @@ func (f *Folder) tree(ctx context.Context) (*tree, error) {
 	if t != nil {
 		return t, nil
 	}
+	return f.look(ctx)
+}
+
+// look is all there is now.
+func (f *Folder) look(ctx context.Context) (*tree, error) {
 	r, err := f.open()
 	if err != nil {
 		return nil, err
 	}
 	defer r.Close()
-	if t, err = f.walk(ctx, r); err != nil {
+	t, err := f.walk(ctx, r)
+	if err != nil {
 		return nil, err
 	}
 	return t, f.here(r)

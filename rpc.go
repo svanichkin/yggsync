@@ -20,8 +20,9 @@ const (
 	frameBytes = 1
 
 	maxFrame    = 32 << 20 // the record of one item has up to 2048 hashes, far less
-	maxRequests = 1024     // of a peer's at once: more are refused
-	atOnce      = 32       // of them answered at once
+	maxHeld     = 64 << 20 // of a device's frames at once: with more its connection ends
+	maxRequests = 1024     // of a device's at once: more are refused
+	atOnce      = 32       // of a connection's answered at once
 
 	callTime  = time.Minute
 	writeTime = time.Minute
@@ -56,9 +57,36 @@ type reply struct {
 	err   error
 }
 
+// budget is what one device may have us hold, over all its connections.
+type budget struct {
+	mu       sync.Mutex
+	bytes    int // of the frames being read, and of the requests not answered
+	requests int
+}
+
+// take reports whether there is room for so much more, and has it taken.
+func (b *budget) take(bytes, requests int) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.bytes+bytes > maxHeld || b.requests+requests > maxRequests {
+		return false
+	}
+	b.bytes += bytes
+	b.requests += requests
+	return true
+}
+
+func (b *budget) give(bytes, requests int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.bytes -= bytes
+	b.requests -= requests
+}
+
 // rpc is both sides' calls over one connection.
 type rpc struct {
 	conn   net.Conn
+	budget *budget
 	handle func(ctx context.Context, method string, params json.RawMessage) (any, error) // []byte goes as bytes
 
 	writing sync.Mutex
@@ -68,7 +96,9 @@ type rpc struct {
 	err     error // why it ended
 }
 
-func newRPC(conn net.Conn) *rpc { return &rpc{conn: conn, waiting: map[uint64]chan reply{}} }
+func newRPC(conn net.Conn) *rpc {
+	return &rpc{conn: conn, budget: &budget{}, waiting: map[uint64]chan reply{}}
+}
 
 func (r *rpc) write(kind byte, parts ...[]byte) error {
 	n := 0
@@ -180,7 +210,7 @@ func (r *rpc) run(ctx context.Context) error {
 }
 
 func (r *rpc) read(ctx context.Context, answering *sync.WaitGroup) error {
-	pending := make(chan struct{}, maxRequests)
+	var refused chan uint64
 	working := make(chan struct{}, atOnce)
 	var head [5]byte
 	for {
@@ -191,9 +221,17 @@ func (r *rpc) read(ctx context.Context, answering *sync.WaitGroup) error {
 		if n > maxFrame {
 			return errors.New("a frame too long")
 		}
+		size := int(n)
+		if !r.budget.take(size, 0) {
+			return errors.New("the device sends more than it may")
+		}
 		b := make([]byte, n)
 		if _, err := io.ReadFull(r.conn, b); err != nil {
+			r.budget.give(size, 0)
 			return err
+		}
+		if head[0] != frameJSON {
+			r.budget.give(size, 0)
 		}
 		switch head[0] {
 		case frameBytes:
@@ -208,9 +246,11 @@ func (r *rpc) read(ctx context.Context, answering *sync.WaitGroup) error {
 		}
 		var m message
 		if err := json.Unmarshal(b, &m); err != nil {
+			r.budget.give(size, 0)
 			return err
 		}
 		if m.Method == "" {
+			r.budget.give(size, 0)
 			if m.ID != nil {
 				a := reply{json: m.Result}
 				if m.Error != nil {
@@ -222,16 +262,24 @@ func (r *rpc) read(ctx context.Context, answering *sync.WaitGroup) error {
 		}
 		// The reader never waits for an answer to be written: with both
 		// sides' readers waiting so, neither would go on.
-		select {
-		case pending <- struct{}{}:
-		default:
-			if m.ID != nil {
-				answering.Go(func() { r.refuse(*m.ID, &rpcError{codeBusy, "too many requests"}) })
+		if !r.budget.take(0, 1) {
+			r.budget.give(size, 0)
+			if m.ID == nil {
+				continue
+			}
+			if refused == nil {
+				refused = make(chan uint64, maxRequests)
+				answering.Go(func() { r.refuseAll(ctx, refused) })
+			}
+			select {
+			case refused <- *m.ID:
+			default:
+				return errors.New("the peer asks on and does not read the answers")
 			}
 			continue
 		}
 		answering.Go(func() {
-			defer func() { <-pending }()
+			defer r.budget.give(size, 1)
 			working <- struct{}{}
 			defer func() { <-working }()
 			res, err := r.handle(ctx, m.Method, m.Params)
@@ -253,6 +301,18 @@ func (r *rpc) read(ctx context.Context, answering *sync.WaitGroup) error {
 			}
 			_ = r.send(message{ID: m.ID, Result: raw})
 		})
+	}
+}
+
+// refuseAll says that there were too many, one by one.
+func (r *rpc) refuseAll(ctx context.Context, ids <-chan uint64) {
+	for {
+		select {
+		case id := <-ids:
+			r.refuse(id, &rpcError{codeBusy, "too many requests"})
+		case <-ctx.Done():
+			return
+		}
 	}
 }
 

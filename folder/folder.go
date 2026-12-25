@@ -117,6 +117,7 @@ type Folder struct {
 	touched   map[string]bool // folders whose names are to be on the disk
 	snap      *tree           // of the Scan that goes on
 	attrsAt   map[string]cachedAttrs
+	toldOf    map[string]bool // problems of the last Scan
 	expireAt  time.Time
 }
 
@@ -161,10 +162,15 @@ func short(s string) string {
 // Share keeps the folder dir the same on all the devices that share one of
 // that name. The first time it has to be there; later, while it is not (its
 // disk is not connected), it is waited for. One folder is to have one name, on
-// one node: while a program has it, another gets yggsync.ErrInUse.
+// one node: while a program has it, another gets yggsync.ErrInUse. The node's own
+// folder is neither to be in it nor around it (ErrOverlap): its key would go to
+// the others.
 func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err error) {
 	dir, err = filepath.Abs(dir)
 	if err != nil {
+		return nil, err
+	}
+	if err := separate(dir, n.Dir()); err != nil {
 		return nil, err
 	}
 	if opts.KeepOld == 0 {
@@ -224,8 +230,15 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 		return nil, err
 	}
 	f.lock, err = disk.LockUser(short(f.id + realPath(dir)))
-	if err != nil {
+	if errors.Is(err, disk.ErrLocked) {
 		return nil, fmt.Errorf("%w: %s", yggsync.ErrInUse, dir)
+	}
+	var noLock error
+	if errors.Is(err, disk.ErrNoLock) {
+		noLock, err = fmt.Errorf("%w: %s: %w", yggsync.ErrNoLock, dir, err), nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	defer func() {
 		if err != nil {
@@ -255,14 +268,45 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 			return nil, errors.Join(err, n.Unshare(name), n.Unshare(name+"#attrs"))
 		}
 	}
+	if noLock != nil {
+		n.Failed(name, "", noLock)
+	}
 	ctx, stop := context.WithCancel(context.Background())
 	f.stop = stop
 	f.clean()
-	_ = f.Scan(ctx) // told to Config.OnError, and looked at again
+	_ = f.Scan(ctx) // told to Config.OnError, or waited for; and looked at again
 	if opts.Resolver != nil {
 		f.ended.Go(func() { f.solve(ctx) })
 	}
 	return f, nil
+}
+
+// ErrOverlap: the folder is the node's own (yggsync.Config.Dir), or one of them
+// is in the other.
+var ErrOverlap = errors.New("folder: the folder shared and the node's own are not apart")
+
+// separate is nil if neither of the two is in the other. They are compared as the
+// system has them: by another name, a link, in other letters, it is the same
+// folder. One that is not there is looked at by those it would be in.
+func separate(dir, own string) error {
+	within := func(p, in string) bool {
+		top, err := os.Stat(in)
+		if err != nil {
+			return false // nothing is in it
+		}
+		for p = realPath(p); ; p = filepath.Dir(p) {
+			if fi, err := os.Stat(p); err == nil && os.SameFile(fi, top) {
+				return true
+			}
+			if p == filepath.Dir(p) {
+				return false
+			}
+		}
+	}
+	if within(own, dir) || within(dir, own) {
+		return fmt.Errorf("%w: %s and %s", ErrOverlap, dir, own)
+	}
+	return nil
 }
 
 // realPath is dir with no links on the way, as far as it is there.
@@ -329,6 +373,9 @@ func (f *Folder) here(r *os.Root) error {
 	if err != nil || string(b) != f.id {
 		return fmt.Errorf("%w: %s is not the folder it was", yggsync.ErrAway, f.dir)
 	}
+	if err := separate(f.dir, f.node.Dir()); err != nil { // another disk, another place
+		return err
+	}
 	if fi != nil {
 		f.idFile.Store(&fi)
 	}
@@ -340,21 +387,37 @@ func (f *Folder) here(r *os.Root) error {
 func (f *Folder) Waiting() bool { return f.node.Waiting(f.name) }
 
 // Scan looks through the folder for what was changed. While the folder is not
-// there (Waiting) it does nothing, and gives yggsync.ErrAway.
+// there (Waiting) it does nothing, and gives yggsync.ErrAway. Any other error is
+// told to yggsync.Config.OnError too; a file that cannot be synced as it is (its
+// name), once while it lasts.
 func (f *Folder) Scan(ctx context.Context) error {
-	r, err := f.open()
-	if err != nil {
-		_ = f.node.Scan(ctx, f.name) // the core is to know that it waits
-		_ = f.node.Scan(ctx, f.name+"#attrs")
-		return err
-	}
-	t, err := f.walk(ctx, r)
+	err := separate(f.dir, f.node.Dir())
+	var t *tree
 	if err == nil {
-		err = f.here(r)
+		t, err = f.look(ctx)
 	}
-	r.Close()
 	if err != nil {
+		if errors.Is(err, yggsync.ErrAway) {
+			_ = f.node.Scan(ctx, f.name) // the core is to know that it waits
+			_ = f.node.Scan(ctx, f.name+"#attrs")
+		} else if ctx.Err() == nil {
+			f.node.Failed(f.name, "", err)
+		}
 		return err
+	}
+	var problems []error
+	told := map[string]bool{}
+	for _, p := range t.problems {
+		problems = append(problems, p.err)
+		told[p.key+": "+p.err.Error()] = true
+	}
+	f.mu.Lock()
+	told, f.toldOf = f.toldOf, told
+	f.mu.Unlock()
+	for _, p := range t.problems {
+		if !told[p.key+": "+p.err.Error()] {
+			f.node.Failed(f.name, p.key, p.err)
+		}
 	}
 	f.mu.Lock()
 	f.snap = t
@@ -367,7 +430,7 @@ func (f *Folder) Scan(ctx context.Context) error {
 	if due {
 		f.clean()
 	}
-	return errors.Join(append(t.problems, err)...)
+	return errors.Join(append(problems, err)...)
 }
 
 // Dir is where the folder is.

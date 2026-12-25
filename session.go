@@ -1,6 +1,7 @@
 package yggsync
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,12 @@ const (
 	protocol  = 1
 	pageSize  = 512 << 10 // of an index, about
 	pieceSize = 256 << 10 // of an item, asked for at once
+
+	// Of one device's sessions at once: past it the oldest makes room (with a
+	// connection cut the device may be back before it is known here), and while
+	// twice as many are ending still, new ones are closed. Two devices have two
+	// at the most, each having dialed the other.
+	maxSessions = 8
 
 	lookAgain  = 10 * time.Minute // with no news, in case one was missed
 	retryAfter = 30 * time.Second // what could not be taken
@@ -83,6 +90,7 @@ type Session struct {
 	rpc  *rpc
 	done chan struct{}
 
+	nth    uint64      // of the node's
 	closed atomic.Bool // by us: it is ending
 
 	news    chan struct{} // the peer has changed something
@@ -95,7 +103,8 @@ type Session struct {
 // Connect begins a session over conn with the device at the address peer, for
 // an app with connections of its own: it has made sure that it is that
 // device. One that is not ours (Add) is closed at once. It answers the peer
-// from now on; Run, or Pull, takes what the peer has.
+// from now on; Run, or Pull, takes what the peer has. Of more than eight with
+// one device the oldest is closed.
 func (n *Node) Connect(ctx context.Context, conn net.Conn, peer string) *Session {
 	s := &Session{
 		node: n, peer: peer, rpc: newRPC(conn), done: make(chan struct{}),
@@ -103,10 +112,7 @@ func (n *Node) Connect(ctx context.Context, conn net.Conn, peer string) *Session
 	}
 	s.rpc.handle = s.answer
 	n.mu.Lock()
-	n.sessions[s] = true
-	if !n.devices[peer] {
-		conn.Close()
-	}
+	n.admitLocked(s)
 	n.mu.Unlock()
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	go func() {
@@ -115,10 +121,46 @@ func (n *Node) Connect(ctx context.Context, conn net.Conn, peer string) *Session
 		stop()
 		n.mu.Lock()
 		delete(n.sessions, s)
+		if n.of(peer) == nil {
+			delete(n.budgets, peer)
+		}
 		n.mu.Unlock()
 	}()
 	go s.telling()
 	return s
+}
+
+// of is the sessions with that device, the oldest first. n.mu is held.
+func (n *Node) of(peer string) (out []*Session) {
+	for s := range n.sessions {
+		if s.peer == peer {
+			out = append(out, s)
+		}
+	}
+	slices.SortFunc(out, func(a, b *Session) int { return cmp.Compare(a.nth, b.nth) })
+	return out
+}
+
+func (n *Node) admitLocked(s *Session) {
+	all := n.of(s.peer)
+	n.nth++
+	s.nth = n.nth
+	n.sessions[s] = true
+	b := n.budgets[s.peer]
+	if b == nil {
+		b = &budget{}
+		n.budgets[s.peer] = b
+	}
+	s.rpc.budget = b
+	if !n.devices[s.peer] || len(all) >= 2*maxSessions {
+		s.Close()
+		return
+	}
+	open := slices.DeleteFunc(all, func(o *Session) bool { return o.closed.Load() })
+	for len(open) >= maxSessions {
+		open[0].Close()
+		open = open[1:]
+	}
 }
 
 // Close ends the session.
@@ -243,7 +285,7 @@ func (s *Session) answer(ctx context.Context, method string, params json.RawMess
 			return nil, err
 		}
 		c.mu.Lock()
-		defer c.mu.Unlock()
+		defer c.unlock()
 		if c.closed {
 			return nil, nil
 		}
@@ -265,7 +307,7 @@ func (s *Session) answer(ctx context.Context, method string, params json.RawMess
 
 func (n *Node) page(c *collection, a indexAsk) (*indexPage, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.unlock()
 	if c.closed || c.away.Load() {
 		return nil, errGone
 	}
@@ -290,7 +332,7 @@ func (c *collection) piece(a getAsk) ([]byte, error) {
 	c.mu.Lock()
 	e := c.idx.entries[a.Key]
 	damaged := c.idx.lacks[a.Key] == lackDamaged
-	c.mu.Unlock()
+	c.unlock()
 	if e == nil || e.Deleted || e.id() != a.ID || damaged {
 		return nil, errGone
 	}

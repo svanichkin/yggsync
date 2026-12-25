@@ -3,20 +3,22 @@
 package disk
 
 import (
+	"errors"
+	"fmt"
 	"io"
 	"os"
 	"syscall"
 )
 
 // Lock takes the file for this caller alone, until it is closed or the program
-// ends in any way. ErrLocked: another has it.
+// ends in any way. ErrLocked: another has it. ErrNoLock: see there.
 func Lock(path string) (io.Closer, error) {
 	f, err := Open(path, os.O_RDWR|os.O_CREATE)
 	if err != nil {
 		return nil, err
 	}
 	for {
-		err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		err = flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
 		if err != syscall.EINTR {
 			break
 		}
@@ -28,8 +30,14 @@ func Lock(path string) (io.Closer, error) {
 		f.Close()
 		return nil, ErrLocked
 	}
-	return f, nil // a disk with no locks: as it was without them
+	if errors.Is(err, errors.ErrUnsupported) || errors.Is(err, syscall.ENOLCK) { // of the disk
+		return f, fmt.Errorf("%w: %w", ErrNoLock, err)
+	}
+	f.Close()
+	return nil, &os.PathError{Op: "lock", Path: path, Err: err}
 }
+
+var flock = syscall.Flock // tests have it fail
 
 type locked struct{ *os.File }
 
@@ -39,3 +47,5 @@ func (l locked) Close() error {
 	_ = syscall.Flock(int(l.Fd()), syscall.LOCK_UN)
 	return l.File.Close()
 }
+
+var notThere = []error{syscall.ENOTDIR, syscall.EROFS} // noPlace

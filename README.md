@@ -128,6 +128,11 @@ err = n.Sync(ctx)              // once, with all that can be reached now
 err = n.Serve(ctx)             // or for good: answers, redials, tells of changes
 ```
 
+`OnChange` and `OnError` may ask the node anything. Call `Close`, `Pull` and
+`Sync` from them in a goroutine only: those wait for them to return. `Dir` must
+be neither inside a shared folder nor around one (`folder.ErrOverlap`): the
+device's key is in it.
+
 | | |
 | --- | --- |
 | `Add`, `Remove`, `Devices` | the other devices, by Yggdrasil address; remembered |
@@ -259,6 +264,7 @@ on every device.
 | --- | --- |
 | A stranger connects | not one of the devices (`Add`): reset at once, before a byte is read, with nothing said, kept or started for it |
 | Strangers connect in their thousands | the same for each; out of files, `Serve` waits and goes on |
+| One of your devices floods the others | at most 64 MiB of requests, 1024 requests and 8 connections of one device at once; past that it is refused or cut off |
 | Bytes spoiled on the way or by a disk | hashes do not match: not put; `Verify` finds them on this device |
 | A device alters another's change as it passes it on | the signature does not match |
 | An entry of the journal changed, taken out of the middle or moved | the chain breaks; `History` and `Verify` tell |
@@ -268,6 +274,12 @@ And what it does not:
 
 - **A device of yours that turned bad** can change and delete anything, as you
   can on it. Remove it.
+- **Your devices from each other.** Each device you `Add` gets every collection
+  the node shares under a name it shares too. For groups that are not to see
+  each other's data, open a node for each, with its own `Dir` and `Port`.
+- **A connection of your own.** With `Connect` it is the app that makes sure who
+  is on the other side, and that nobody reads on the way. The library checks
+  neither.
 - **A flood that fills the line**, or the Yggdrasil node itself. By the time
   the library sees a stranger, the node has taken its connection. To stop it
   sooner, close TCP port 7778 to other addresses in the firewall.

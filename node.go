@@ -40,8 +40,9 @@ import (
 
 // Config is what a Node is opened with.
 type Config struct {
-	// Dir is the node's own folder: indexes, downloads not finished. Not
-	// inside a folder that is synced.
+	// Dir is the node's own folder: indexes, downloads not finished, and the
+	// key, if it is made here. Neither inside a folder that is synced nor
+	// around one.
 	Dir string
 	// Network is the app's Yggdrasil node. nil: the Yggdrasil installed on
 	// the computer.
@@ -63,6 +64,10 @@ type Config struct {
 	OnChange func(collection, key string)
 	// OnError tells of an item that could not be taken or read (key "": of
 	// the whole collection). It is tried again, unless err is ErrRefused.
+	//
+	// OnChange and OnError may ask the node anything, and change things. What
+	// waits for them to return is to be called in a goroutine: Close, of the
+	// node or of what is shared, and a Session's Pull and Sync.
 	OnError func(collection, key string, err error)
 }
 
@@ -120,9 +125,13 @@ type Node struct {
 	mu       sync.Mutex
 	cols     map[string]*collection
 	sessions map[*Session]bool
+	nth      uint64 // the last session's
 	devices  map[string]bool
 	self     self
-	wake     chan struct{} // the devices changed: Serve looks again
+	unsaved  bool // self is not on the disk as it is here
+	closed   bool
+	budgets  map[string]*budget // by device, while it has sessions
+	wake     chan struct{}      // the devices changed: Serve looks again
 }
 
 type collection struct {
@@ -137,9 +146,33 @@ type collection struct {
 	keyMu sync.Mutex
 	turns map[string]*turns
 
+	tell  func(key string, err error) // to Config.OnError
+	notes []note                      // to be told of by unlock
+
 	reminded bool        // remindedLocked has told
 	closed   bool        // Unshare, Close
 	away     atomic.Bool // ErrAway
+}
+
+type note struct {
+	key string
+	err error
+}
+
+// failedLocked tells Config.OnError, when c.mu is let go of: the app may ask
+// the node then.
+func (c *collection) failedLocked(key string, err error) {
+	c.notes = append(c.notes, note{key, err})
+}
+
+// unlock is the end of each hold of c.mu.
+func (c *collection) unlock() {
+	notes := c.notes
+	c.notes = nil
+	c.mu.Unlock()
+	for _, x := range notes {
+		c.tell(x.key, x.err)
+	}
 }
 
 // merges reports whether these are to be merged.
@@ -189,11 +222,24 @@ const partLife = 7 * 24 * time.Hour // of a download nobody went on with
 // the program runs twice.
 var ErrInUse = errors.New("yggsync: the folder is in use by another Node or program")
 
+// ErrNoLock is told to Config.OnError once, when Config.Dir or a folder shared
+// is opened: the disk or the system has no locks, so a second program that
+// opens the same would not be stopped (ErrInUse). The app is to see to it.
+var ErrNoLock = errors.New("yggsync: no locks here: a second program is not kept out")
+
+var lockFile = disk.Lock // tests have it fail
+
 // Open is the node kept in cfg.Dir (made if need be). One Node at a time
 // may have it open (ErrInUse).
 func Open(cfg Config) (node *Node, err error) {
 	if cfg.Key != nil && len(cfg.Key) != ed25519.PrivateKeySize {
 		return nil, errors.New("yggsync: the key is not an Ed25519 private key")
+	}
+	if cfg.Dir == "" {
+		return nil, errors.New("yggsync: Config.Dir is not given")
+	}
+	if cfg.Dir, err = filepath.Abs(cfg.Dir); err != nil {
+		return nil, err
 	}
 	if cfg.Port == 0 {
 		cfg.Port = Port
@@ -206,13 +252,15 @@ func Open(cfg Config) (node *Node, err error) {
 			return nil, err
 		}
 	}
-	lock, err := disk.Lock(filepath.Join(cfg.Dir, "lock"))
+	lock, err := lockFile(filepath.Join(cfg.Dir, "lock"))
 	if errors.Is(err, disk.ErrLocked) {
 		return nil, fmt.Errorf("%w: %s", ErrInUse, cfg.Dir)
 	}
-	if err != nil {
+	noLock := errors.Is(err, disk.ErrNoLock)
+	if err != nil && !noLock {
 		return nil, err
 	}
+	noLockErr := err
 	defer func() {
 		if err != nil {
 			lock.Close()
@@ -224,6 +272,7 @@ func Open(cfg Config) (node *Node, err error) {
 	}
 	n := &Node{
 		lock: lock, cfg: cfg, network: cfg.Network, key: cfg.Key, self: me, now: time.Now, cols: map[string]*collection{}, sessions: map[*Session]bool{},
+		budgets: map[string]*budget{},
 		devices: map[string]bool{}, wake: make(chan struct{}, 1),
 	}
 	for _, d := range me.Devices {
@@ -259,6 +308,9 @@ func Open(cfg Config) (node *Node, err error) {
 	n.journal, damage, err = openJournal(filepath.Join(cfg.Dir, "journal.jsonl"), n.key)
 	if err != nil {
 		return nil, err
+	}
+	if noLock && cfg.OnError != nil {
+		cfg.OnError("", "", fmt.Errorf("%w: %s: %w", ErrNoLock, cfg.Dir, noLockErr))
 	}
 	if damage != nil && cfg.OnError != nil {
 		cfg.OnError("", "", damage)
@@ -300,10 +352,12 @@ func (n *Node) public() ed25519.PublicKey { return n.key.Public().(ed25519.Publi
 // Address is this device's Yggdrasil address: what the others Add.
 func (n *Node) Address() string { return n.address }
 
-// Dir is Config.Dir.
+// Dir is Config.Dir, from the root.
 func (n *Node) Dir() string { return n.cfg.Dir }
 
-// Close ends the sessions and closes the indexes.
+// Close ends the sessions and closes the indexes. An error may be of the list
+// of the devices, that could not be written down since: one taken out (Remove)
+// is there again after the next Open.
 func (n *Node) Close() error {
 	n.mu.Lock()
 	var ss []*Session
@@ -312,6 +366,8 @@ func (n *Node) Close() error {
 	}
 	cols := n.cols
 	n.cols = map[string]*collection{}
+	first := !n.closed
+	n.closed = true
 	n.mu.Unlock()
 	for _, s := range ss {
 		s.Close()
@@ -322,7 +378,12 @@ func (n *Node) Close() error {
 		c.mu.Lock()
 		c.endLocked()
 		err = errors.Join(err, c.idx.close())
-		c.mu.Unlock()
+		c.unlock()
+	}
+	if first { // later another Node may have the folder
+		n.mu.Lock()
+		err = errors.Join(err, n.savedLocked())
+		n.mu.Unlock()
 	}
 	err = errors.Join(err, n.journal.close())
 	_ = n.lock.Close() // closed already, if Close was called before
@@ -335,21 +396,30 @@ func (n *Node) Share(name string, src Source, opts Options) error {
 	if name == "" {
 		return errors.New("yggsync: a collection with no name")
 	}
+	c, lost, err := n.share(name, src, opts)
+	if lost != nil {
+		n.failed(c, "", lost)
+	}
+	return err
+}
+
+// share is Share; lost: what the journal should have, and has not.
+func (n *Node) share(name string, src Source, opts Options) (c *collection, lost, err error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.cols[name] != nil {
-		return fmt.Errorf("yggsync: %q is shared already", name)
+		return nil, nil, fmt.Errorf("yggsync: %q is shared already", name)
 	}
 	dir := short(name)
 	file := filepath.Join(n.cfg.Dir, "index", dir+".jsonl")
 	if opts.Anew {
 		if err := ignore(os.Remove(file), fs.ErrNotExist); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
 	idx, err := openIndex(file, n.address)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	if f, ok := src.(Flusher); ok {
 		idx.before = f.Flush
@@ -361,18 +431,19 @@ func (n *Node) Share(name string, src Source, opts Options) error {
 		}
 		idx.seq = max(idx.seq, n.journal.seq(name))
 		if err := idx.rewrite(); err != nil {
-			return err
+			return nil, nil, err
 		}
 	}
-	c := &collection{name: name, dir: dir, src: src, opts: opts, idx: idx, keys: map[string]*keyLock{}, turns: map[string]*turns{}}
+	c = &collection{name: name, dir: dir, src: src, opts: opts, idx: idx, keys: map[string]*keyLock{}, turns: map[string]*turns{}}
+	c.tell = func(key string, err error) { n.failed(c, key, err) }
 	n.cols[name] = c
 	if own := idx.seen[n.address]; own.Entry > 0 {
 		if err := n.journal.has(own.Entry, own.Hash); err != nil {
 			c.reminded = true
-			n.failed(c, "", err)
+			lost = err
 		}
 	}
-	return nil
+	return c, lost, nil
 }
 
 // Unshare ends the sharing of a collection on this device. When it returns,
@@ -387,7 +458,7 @@ func (n *Node) Unshare(name string) error {
 		return fmt.Errorf("yggsync: %q is not shared", name)
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.unlock()
 	c.endLocked()
 	return errors.Join(n.journal.flush(), c.idx.close())
 }
@@ -422,9 +493,14 @@ func (n *Node) names() []string {
 	return out
 }
 
-func (n *Node) failed(c *collection, key string, err error) {
+// failed tells Config.OnError. No lock is held: see failedLocked.
+func (n *Node) failed(c *collection, key string, err error) { n.Failed(c.name, key, err) }
+
+// Failed tells Config.OnError, for a package with a source of its own: of what
+// the source came upon by itself.
+func (n *Node) Failed(collection, key string, err error) {
 	if n.cfg.OnError != nil {
-		n.cfg.OnError(c.name, key, err)
+		n.cfg.OnError(collection, key, err)
 	}
 }
 
@@ -467,7 +543,7 @@ func (n *Node) Scan(ctx context.Context, name string) error {
 			lacks = append(lacks, k)
 		}
 	}
-	c.mu.Unlock()
+	c.unlock()
 	slices.Sort(look)
 	err = n.look(ctx, c, look, false)
 	c.mu.Lock()
@@ -476,7 +552,7 @@ func (n *Node) Scan(ctx context.Context, name string) error {
 		c.idx.add(line{Looked: true})
 		err = errors.Join(err, c.idx.flush())
 	}
-	c.mu.Unlock()
+	c.unlock()
 	if n.wanted(c, lacks) || back {
 		n.mu.Lock()
 		for s := range n.sessions {
@@ -502,14 +578,14 @@ func (n *Node) wanted(c *collection, lacks []string) bool {
 		c.mu.Lock()
 		c.idx.lack(k, "")
 		found = true
-		c.mu.Unlock()
+		c.unlock()
 	}
 	if found {
 		c.mu.Lock()
-		defer c.mu.Unlock()
+		defer c.unlock()
 		c.idx.readAnew()
 		if err := c.idx.flush(); err != nil && !c.closed {
-			n.failed(c, "", err)
+			c.failedLocked("", err)
 		}
 	}
 	return found
@@ -541,16 +617,16 @@ func (n *Node) look(ctx context.Context, c *collection, keys []string, told bool
 		}
 		if ignore(ignore(err, ErrIgnored), errWaits) != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", k, err))
-			n.failed(c, k, err)
+			c.failedLocked(k, err)
 		}
-		c.mu.Unlock() // the others' turn: a big item takes long
+		c.unlock() // the others' turn: a big item takes long
 		c.mu.Lock()
 	}
 	if !c.closed {
 		errs = append(errs, n.journal.flush(), c.idx.flush())
 	}
 	news := c.idx.seq != before
-	c.mu.Unlock()
+	c.unlock()
 	if news {
 		n.tell(c)
 	}
@@ -681,7 +757,7 @@ func (n *Node) setLocked(c *collection, e entry, from Content) error {
 	// The item is as it is by now: a journal that cannot be written is told
 	// of, and the sync goes on.
 	if err := n.journal.add(ev); err != nil {
-		n.failed(c, e.Key, fmt.Errorf("the journal: %w", err))
+		c.failedLocked(e.Key, fmt.Errorf("the journal: %w", err))
 	}
 	c.idx.set(e, true)
 	return nil
@@ -713,7 +789,7 @@ func (n *Node) Item(name, key string) (Item, bool) {
 		return Item{}, false
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.unlock()
 	e := c.idx.entries[key]
 	if e == nil || e.Deleted || e.Ignored {
 		return Item{}, false
@@ -730,7 +806,7 @@ func (n *Node) Items(name string) []Item {
 		return nil
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	defer c.unlock()
 	var out []Item
 	for _, e := range c.idx.entries {
 		if !e.Deleted && !e.Ignored {

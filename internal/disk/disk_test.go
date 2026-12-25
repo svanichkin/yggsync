@@ -54,7 +54,7 @@ func TestLock(t *testing.T) {
 }
 
 // The programs of one user see each other's locks; with no place for them,
-// nobody is kept out.
+// nobody is kept out, and that is said.
 func TestLockUser(t *testing.T) {
 	home := t.TempDir()
 	for _, k := range []string{"HOME", "XDG_CACHE_HOME", "LocalAppData", "TMPDIR"} {
@@ -85,7 +85,7 @@ func TestLockUser(t *testing.T) {
 	}
 	t.Setenv("TMPDIR", filepath.Join(home, "file"))
 	for range 2 {
-		if _, err = LockUser("x"); err != nil {
+		if a, err = LockUser("x"); !errors.Is(err, ErrNoLock) || a.Close() != nil {
 			t.Fatal(err)
 		}
 	}

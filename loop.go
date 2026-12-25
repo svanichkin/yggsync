@@ -86,12 +86,12 @@ func (n *Node) loopsLocked(c *collection, e *entry, id, stamp string) bool {
 		if mine {
 			t.wait = nil
 		}
-		c.mu.Unlock()
+		c.unlock()
 		if mine {
 			_ = n.Changed(context.Background(), c.name, e.Key) // told to OnError
 		}
 	})
-	n.failed(c, e.Key, ErrLoop)
+	c.failedLocked(e.Key, ErrLoop)
 	return true
 }
 

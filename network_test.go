@@ -405,9 +405,17 @@ func TestFlood(t *testing.T) {
 	want(t, a, map[string]string{"x": "1"})
 	strangers.Wait()
 	eventually(t, "nothing left of them", func() bool { return runtime.NumGoroutine() <= before+5 })
-	if n := len(a.sessions); n != 0 {
-		t.Fatal(n, "sessions")
-	}
+	// b's own may be ending still: nobody else's is there.
+	eventually(t, "b is gone", func() bool {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		for s := range a.sessions {
+			if s.peer != b.Address() {
+				t.Fatal("a session with ", s.peer)
+			}
+		}
+		return len(a.sessions) == 0
+	})
 }
 
 type tired struct {
