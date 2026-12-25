@@ -305,6 +305,7 @@ func TestPastTheEnd(t *testing.T) {
 	a, b := newDevice(t, "A", Options{}), newDevice(t, "B", Options{})
 	together(a, b)
 	a.put("x", "1")
+	a.restart() // one just begun nobody can be ahead of
 	r, _ := evil(t, a, b.Address(), silent)
 	epoch := a.collection("c").idx.epoch
 	var p indexPage

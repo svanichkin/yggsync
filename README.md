@@ -178,7 +178,8 @@ not its key. Put `device.json` back, or open a new folder as another device.
 were signed. `ErrInUse`: the program runs twice. `ErrLoop`: an item is changed
 back and forth by itself, by a source or another program; its change waits,
 longer each time, and a new one made here goes at once. `ErrClosed`: the node
-was closed. `ErrNoLock`, told to `OnError`: there are no locks here, so a second
+was closed. `folder.ErrClosed`: the folder was; nothing in it is changed after
+its `Close`. `ErrNoLock`, told to `OnError`: there are no locks here, so a second
 start is not stopped.
 
 **Connections of your own.** `Connect` runs the exchange over any connection

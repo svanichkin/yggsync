@@ -198,6 +198,10 @@ func (n *Node) sawLocked(c *collection, peer string, at cursor, theirs []Seen) e
 	if has == nil {
 		has = map[string]cursor{}
 	}
+	// An index of a time to come is made up, or its device's clock is far ahead:
+	// it would be over any true one for good. Only from the device itself is it taken.
+	last := fmt.Sprintf("%013d", n.now().Add(24*time.Hour).UnixMilli())
+	maps.DeleteFunc(has, func(d string, p cursor) bool { return p.Epoch > last && p.Epoch != c.idx.cursors[d].Epoch })
 	for _, s := range theirs {
 		if s.Device != peer || s.check(n, c.name) != nil {
 			continue
@@ -207,7 +211,7 @@ func (n *Node) sawLocked(c *collection, peer string, at cursor, theirs []Seen) e
 		}
 		for d, p := range s.Has {
 			// Epochs sort by when they began.
-			if was := has[d]; d != n.address && n.ours(d) &&
+			if was := has[d]; d != n.address && n.ours(d) && p.Epoch <= last &&
 				cmp.Or(cmp.Compare(p.Epoch, was.Epoch), cmp.Compare(p.After, was.After)) > 0 {
 				has[d] = p
 			}

@@ -56,11 +56,6 @@ func (f *Folder) copyKey(earlier, later yggsync.Item) string {
 		return ""
 	case later.Meta == metaDir: // the two cannot be at one name
 		return f.beside(earlier.Key, earlier.Modified)
-	case later.Modified == earlier.Modified || later.Modified == earlier.Modified+1:
-		// Of one and the same time are two answers of Resolvers to one conflict; a
-		// millisecond after the version in place is the answer given to it, when it
-		// came here before that version was settled.
-		return ""
 	}
 	rule := f.opts.Conflict
 	if f.opts.Rule != nil {
@@ -68,6 +63,12 @@ func (f *Folder) copyKey(earlier, later yggsync.Item) string {
 	}
 	switch rule {
 	case Ask:
+		if later.Modified == earlier.Modified || later.Modified == earlier.Modified+1 {
+			// Of one and the same time are two answers of Resolvers to one conflict; a
+			// millisecond after the version in place is the answer given to it, when it
+			// came here before that version was settled.
+			return ""
+		}
 		return fmt.Sprint(conflicts, "/", earlier.Modified, "-", later.Modified, "/", earlier.Key)
 	case KeepBoth:
 		return f.beside(earlier.Key, earlier.Modified)
@@ -126,6 +127,11 @@ const (
 // Resolve ends a conflict on every device. Of one resolved already, here or on
 // another device, it is fs.ErrNotExist.
 func (f *Folder) Resolve(ctx context.Context, c Unresolved, a Answer) error {
+	done, err := f.change(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
 	return f.resolve(ctx, c, a, time.Now(), nil)
 }
 

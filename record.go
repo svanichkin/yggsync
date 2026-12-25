@@ -102,7 +102,7 @@ func (r *Record) form() error {
 	}
 	size := 0
 	for w, n := range r.Version {
-		if size += len(w); n > 1<<53 || len(w) > maxWriter || size > maxVersion {
+		if size += len(w); n > maxNumber || len(w) > maxWriter || size > maxVersion {
 			return errors.New("a version out of range")
 		}
 	}

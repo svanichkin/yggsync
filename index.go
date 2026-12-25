@@ -110,6 +110,7 @@ type index struct {
 	fresh   bool            // the epoch began with this opening
 	lacks   map[string]string
 	first   map[string]string // the hash of an item's first block: the last such item's key
+	begun   bool              // the epoch began in this opening: this index is no old one
 
 	// before, if set, is to be done before what was added goes to the file,
 	// which is kept in buf until then (Flusher).
@@ -206,7 +207,20 @@ func (x *index) begin() {
 	id := rand.Text()[:10]
 	x.epoch, x.shown = fmt.Sprintf("%013d-%s", time.Now().UnixMilli(), id), 0
 	x.writer, x.looked, x.forgot = x.self+"/"+id, false, 0
+	x.begun = true
 }
+
+// goesOn has this device be another writer, in the same index, if there is no
+// number left after the one it has in v: a change of its own would be of a
+// version nobody takes.
+func (x *index) goesOn(v Version) {
+	if v[x.writer] >= maxNumber {
+		x.writer, x.forgot = x.self+"/"+rand.Text()[:10], 0
+		x.failed = cmp.Or(x.failed, errSpent) // written anew by the flush
+	}
+}
+
+var errSpent = errors.New("yggsync: the writer's numbers are spent")
 
 func (x *index) close() error {
 	if x.closed {

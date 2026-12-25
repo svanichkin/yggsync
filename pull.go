@@ -244,7 +244,9 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error
 		if l != nil {
 			ours = l.Version[c.idx.writer]
 		}
-		if r.Version[c.idx.writer] > max(ours, c.idx.forgot) && (l != nil || !r.Deleted) { // one deleted we may have forgotten (Trim)
+		// One deleted we may have forgotten (Trim). And of an index begun in this
+		// opening nobody can know more than we do: a number made up is only gone on from.
+		if r.Version[c.idx.writer] > max(ours, c.idx.forgot) && (l != nil || !r.Deleted) && !c.idx.begun {
 			n.restoredLocked(c)
 		}
 		err := n.lookLocked(c, r.Key, false)
@@ -349,6 +351,7 @@ func (n *Node) settleLocked(c *collection, r *Record, got Staged, peer string) (
 	}
 	// The content for this version is chosen here, and may be another where
 	// the sides are other ones: so it is a change of ours.
+	c.idx.goesOn(e.Version)
 	e.Version = e.Version.bump(c.idx.writer, n.now())
 	mine := rank(&l.Record, r) > 0
 	both := !l.Deleted && !r.Deleted

@@ -28,7 +28,7 @@ part folder go test ./folder
 part folder-race go test -race -short ./folder
 part cases go test -skip 'Conflict|Answers|DeletedAndChanged' ./cases
 part cases-conflicts go test -run 'Conflict|Answers|DeletedAndChanged' ./cases
-part cases-race go test -race -run 'Live|CutOff$/folder-database|TestConflictResolver/both/changed_on|Document' ./cases
+part cases-race go test -race -run 'Live|CutOff$/folder-database|TestConflictResolver/both/changed_on|Document|ThreeAtOnce' ./cases
 part disk go test -race ./internal/...
 part watch bash -c 'cd folder/watch && go vet . && go test -race . && for o in linux windows; do GOOS=$o go build . || exit 1; done'
 part yggdrasil go -C yggtest test -count=1 ./...

@@ -102,6 +102,15 @@ type Folder struct {
 	ended  sync.WaitGroup
 	close  func() error // once
 
+	useMu sync.Mutex
+	over  bool           // Close was called
+	uses  sync.WaitGroup // of enter
+
+	loadMu     sync.Mutex
+	loaded     atomic.Bool  // the state is read: a folder may be away at first
+	stateLost  atomic.Bool  // it was not whole: the attributes are to be asked of the others first
+	attributes func() error // ends the sharing of the attributes; loadMu
+
 	unsolved chan struct{} // there may be something for the Resolver
 
 	mu        sync.Mutex // the folder's changes, and all below
@@ -111,6 +120,9 @@ type Folder struct {
 	noExec    bool              // it keeps no "executable"
 	doubles   bool              // macOS keeps attributes in files beside (isDouble)
 	attrsShow bool              // a change of an attribute shows in the stamp
+	unsure    bool              // what is closed here may be so by this user's umask alone (state.Private)
+	sure      map[string]bool   // but of these paths it is known
+	fitted    bool              // fit was done
 	disk      map[string]string // by key: where it is, when it is not at the key
 	exact     map[string]bool   // names seen on the disk to the letter (anyCase)
 	said      map[string]twin   // stamps our own changes made another
@@ -136,6 +148,8 @@ type state struct {
 	Early map[string]bool            `json:"early,omitempty"` // paths in Held of no file yet
 	Files map[string]string          `json:"files,omitempty"` // which file each path in Held is of, to know it under a new name
 	None  map[string]bool            `json:"none,omitempty"`  // paths whose record is there, and is of no attributes
+	// Private: what is closed for this device alone is in Held. v0.0.6 did not note it.
+	Private bool `json:"private,omitempty"`
 }
 
 func (s *state) init() {
@@ -192,7 +206,7 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 	}
 	f := &Folder{
 		node: n, name: name, dir: dir, opts: opts, word: opts.CopyWord, unsolved: make(chan struct{}, 1),
-		disk: map[string]string{}, exact: map[string]bool{}, said: map[string]twin{}, awaited: map[string]bool{}, taken: map[string]int64{}, copies: map[string]bool{},
+		disk: map[string]string{}, exact: map[string]bool{}, said: map[string]twin{}, awaited: map[string]bool{}, taken: map[string]int64{}, copies: map[string]bool{}, sure: map[string]bool{},
 		touched: map[string]bool{}, attrsAt: map[string]cachedAttrs{},
 	}
 	if f.word == "" {
@@ -215,9 +229,9 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 	case !anew:
 		f.id = string(was)
 		if there == f.id {
-			whole, err = f.load()
+			whole, err = f.load(os.ReadFile(filepath.Join(dir, filepath.FromSlash(stateFile))))
 		} else {
-			whole = true // of its state, when it is back
+			whole = true // of its state open sees, when it is back
 		}
 	case idErr != nil && !errors.Is(idErr, fs.ErrNotExist):
 		return nil, idErr
@@ -229,7 +243,9 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 		}
 		if f.id = there; f.id == "" {
 			f.id = rand.Text()
+			f.state.Private, f.dirty = true, true
 		}
+		f.loaded.Store(true)
 	}
 	if err != nil {
 		return nil, err
@@ -257,11 +273,11 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 	files := n.Unsharer(name)
 	// Attributes this system does not keep were in the state: with it lost they
 	// are asked of the others.
-	err = n.Share(name+"#attrs", attrs{f}, yggsync.Options{Conflict: yggsync.Newest, Merge: mergeAttrs, Anew: anew || !whole})
+	err = n.Share(name+"#attrs", attrs{f}, attrsOptions(anew || !whole))
 	if err != nil {
 		return nil, errors.Join(err, files())
 	}
-	attributes := n.Unsharer(name + "#attrs")
+	f.attributes = n.Unsharer(name + "#attrs")
 	if anew {
 		err = os.MkdirAll(filepath.Join(dir, service), 0o700)
 		if err == nil {
@@ -272,7 +288,7 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 			err = disk.Write(known, []byte(f.id))
 		}
 		if err != nil {
-			return nil, errors.Join(err, files(), attributes())
+			return nil, errors.Join(err, files(), f.attributes())
 		}
 	}
 	if noLock != nil {
@@ -281,9 +297,13 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 	ctx, stop := context.WithCancel(context.Background())
 	f.stop = stop
 	f.close = sync.OnceValue(func() error {
+		f.useMu.Lock()
+		f.over = true
+		f.useMu.Unlock()
 		f.stop()
 		f.ended.Wait()
-		err := errors.Join(files(), attributes())
+		f.uses.Wait()
+		err := errors.Join(files(), f.attributes())
 		_ = f.lock.Close() // of a file nothing was written to
 		return err
 	})
@@ -340,21 +360,90 @@ func readID(dir string) (string, error) {
 	return string(b), err
 }
 
-// load reads the state; whole: it was there.
-func (f *Folder) load() (whole bool, err error) {
-	b, err := os.ReadFile(filepath.Join(f.dir, filepath.FromSlash(stateFile)))
-	if errors.Is(err, fs.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
+// load takes the state as it was read; whole: it was there.
+func (f *Folder) load(b []byte, err error) (whole bool, _ error) {
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return false, err
 	}
-	whole = json.Unmarshal(b, &f.state) == nil
+	whole = err == nil && json.Unmarshal(b, &f.state) == nil
 	if !whole {
 		f.state = state{}
 	}
 	f.state.init()
+	f.loaded.Store(true)
 	return whole, nil
+}
+
+// loadLate is load of a folder that was away as it was shared: before anything is
+// done with it.
+func (f *Folder) loadLate(r *os.Root) error {
+	if f.loaded.Load() {
+		return nil
+	}
+	f.loadMu.Lock()
+	defer f.loadMu.Unlock()
+	if f.loaded.Load() {
+		return nil
+	}
+	b, err := r.ReadFile(stateFile)
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		f.stateLost.Store(err != nil || !json.Valid(b))
+	}
+	_, err = f.load(b, err)
+	return err
+}
+
+// shareAttrs has the attributes be asked of the others (Options.Anew): the state,
+// with those this system does not keep, was not there when the folder came back.
+// Until then the core is told that they are away.
+func (f *Folder) shareAttrs() error {
+	f.loadMu.Lock()
+	defer f.loadMu.Unlock()
+	if !f.stateLost.Load() {
+		return nil
+	}
+	name := f.name + "#attrs"
+	if err := f.attributes(); err != nil {
+		f.node.Failed(name, "", err)
+	}
+	f.stateLost.Store(false)
+	err := f.node.Share(name, attrs{f}, attrsOptions(true))
+	if err != nil {
+		f.stateLost.Store(true)
+		return err
+	}
+	f.attributes = f.node.Unsharer(name)
+	return nil
+}
+
+func attrsOptions(anew bool) yggsync.Options {
+	return yggsync.Options{Conflict: yggsync.Newest, Merge: mergeAttrs, Anew: anew}
+}
+
+// ErrClosed: the Folder was closed (Close). It may be another program's by now.
+var ErrClosed = errors.New("folder: it is closed")
+
+// enter begins something the app asked for, that Close is to wait for.
+func (f *Folder) enter() (done func(), err error) {
+	f.useMu.Lock()
+	defer f.useMu.Unlock()
+	if f.over {
+		return nil, ErrClosed
+	}
+	f.uses.Add(1)
+	return f.uses.Done, nil
+}
+
+// change is enter for what changes the files: only while the core can take it.
+func (f *Folder) change(ctx context.Context) (done func(), err error) {
+	if done, err = f.enter(); err != nil {
+		return nil, err
+	}
+	if err := f.node.Changed(ctx, f.name); err != nil { // the node was closed, not this
+		done()
+		return nil, err
+	}
+	return done, nil
 }
 
 // open is the folder, if it is there: each thing done with it begins so, and
@@ -368,6 +457,10 @@ func (f *Folder) open() (*os.Root, error) {
 		return nil, fmt.Errorf("%w: %w", yggsync.ErrAway, err)
 	}
 	if err := f.here(r); err != nil {
+		r.Close()
+		return nil, err
+	}
+	if err := f.loadLate(r); err != nil {
 		r.Close()
 		return nil, err
 	}
@@ -405,10 +498,32 @@ func (f *Folder) Waiting() bool { return f.node.Waiting(f.name) }
 // told to yggsync.Config.OnError too; a file that cannot be synced as it is (its
 // name), once while it lasts.
 func (f *Folder) Scan(ctx context.Context) error {
+	done, err := f.enter()
+	if err != nil {
+		return err
+	}
+	defer done()
+	return f.scan(ctx)
+}
+
+func (f *Folder) scan(ctx context.Context) error {
 	err := separate(f.dir, f.node.Dir())
 	var t *tree
 	if err == nil {
 		t, err = f.look(ctx)
+	}
+	if err == nil {
+		err = f.shareAttrs()
+	}
+	if err == nil {
+		var news bool
+		var wrong error
+		if news, wrong = f.fit(); wrong != nil && !errors.Is(wrong, yggsync.ErrAway) {
+			f.node.Failed(f.name, "", wrong)
+		}
+		if news { // their stamps are other ones by now
+			t, err = f.look(ctx)
+		}
 	}
 	if err != nil {
 		if errors.Is(err, yggsync.ErrAway) {

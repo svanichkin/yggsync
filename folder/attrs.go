@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/svanichkin/yggsync"
@@ -36,6 +38,9 @@ type held struct {
 	Has   bool   `json:"has,omitempty"`
 	Seen  []byte `json:"seen,omitempty"`
 	Not   bool   `json:"not,omitempty"`
+	// Tried: it was written, and did not stay. One that was not is of a system, or
+	// of Options.Attrs, that did not take it then (fit).
+	Tried bool `json:"tried,omitempty"`
 }
 
 type cachedAttrs struct {
@@ -139,6 +144,13 @@ func (f *Folder) native(r *os.Root, key string, fi fs.FileInfo) (map[string][]by
 
 // all is what the file has, with what is held for it. f.mu is held.
 func (f *Folder) all(key string, native map[string][]byte) map[string][]byte {
+	if f.unsure && !f.sure[key] {
+		f.sure[key] = true
+		_, has := native[attrPrivate]
+		if _, ok := f.state.Held[key][attrPrivate]; has && !ok {
+			f.hold(key, attrPrivate, held{Not: true, Has: true})
+		}
+	}
 	out := map[string][]byte{}
 	for k, v := range native {
 		out[k] = v
@@ -158,6 +170,47 @@ func (f *Folder) all(key string, native map[string][]byte) map[string][]byte {
 		out[k] = h.Value
 	}
 	return out
+}
+
+// fit puts on the files what was held for them, and can be put on them by now:
+// the version before, or Options.Attrs, did not take it. Once in an opening.
+func (f *Folder) fit() (news bool, err error) {
+	r, err := f.open()
+	if err != nil {
+		return false, err
+	}
+	defer r.Close()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.fitted {
+		return false, nil
+	}
+	f.fitted = true
+	var errs []error
+	for _, key := range slices.Sorted(maps.Keys(f.state.Held)) {
+		was := maps.Clone(f.state.Held[key])
+		due := false
+		for k, h := range was {
+			due = due || f.ours(k) && !h.Not && !h.Has && !h.Tried
+		}
+		if !due || f.state.Early[key] || f.skipped(key, false) || f.isDouble(r, key) {
+			continue
+		}
+		fi, err := f.lstat(r, key)
+		if err != nil {
+			continue // gone, or it is told of by the Scan
+		}
+		native, err := f.native(r, key, fi)
+		if err == nil {
+			err = f.apply(r, key, fi, f.all(key, native))
+			news = true
+		}
+		if err != nil {
+			f.state.Held[key], f.fitted = was, false // the next time
+			errs = append(errs, fmt.Errorf("%s: its attributes: %w", key, err))
+		}
+	}
+	return news, errors.Join(errs...)
 }
 
 func (f *Folder) drop(key, name string) {
@@ -232,6 +285,16 @@ func attrsItem(key string, b []byte, fi fs.FileInfo) yggsync.Item {
 	return it
 }
 
+// open is Folder.open, once what is held for the files is known (shareAttrs).
+func (a attrs) open() (*os.Root, error) {
+	r, err := a.f.open()
+	if err == nil && a.f.stateLost.Load() {
+		r.Close()
+		return nil, fmt.Errorf("%w: its attributes are to be asked of the others", yggsync.ErrAway)
+	}
+	return r, err
+}
+
 func (a attrs) check(key string) error {
 	if !allowed(key) || hidden(key) {
 		return yggsync.ErrRefused
@@ -246,7 +309,7 @@ func (a attrs) look(key string) ([]byte, yggsync.Item, error) {
 	if err := a.check(key); err != nil {
 		return nil, yggsync.Item{}, err
 	}
-	r, err := a.f.open()
+	r, err := a.open()
 	if err != nil {
 		return nil, yggsync.Item{}, err
 	}
@@ -282,7 +345,7 @@ func (a attrs) List(ctx context.Context) ([]yggsync.Item, error) {
 	if err != nil {
 		return nil, err
 	}
-	r, err := a.f.open()
+	r, err := a.open()
 	if err != nil {
 		return nil, err
 	}
@@ -299,6 +362,9 @@ func (a attrs) List(ctx context.Context) ([]yggsync.Item, error) {
 		b, err := a.f.attrsOf(r, k, fi)
 		switch {
 		case err != nil:
+			if f := a.f; f.unsure && !f.sure[k] && fi.Mode()&0o077 == 0 && f.ours(attrPrivate) && f.state.Held[k] == nil {
+				f.hold(k, attrPrivate, held{Not: true, Has: true}) // not known now, it is not to be told of later
+			}
 			out = append(out, yggsync.Item{Key: k}) // the core looks, and is told
 		case b != nil:
 			out = append(out, attrsItem(k, b, fi))
@@ -323,7 +389,17 @@ func (a attrs) List(ctx context.Context) ([]yggsync.Item, error) {
 	for _, k := range early {
 		add(k, nil)
 	}
-	return out, a.f.here(r)
+	if err := a.f.here(r); err != nil {
+		return nil, err
+	}
+	a.f.mu.Lock()
+	defer a.f.mu.Unlock()
+	if !a.f.state.Private {
+		a.f.state.Private, a.f.dirty = true, true
+	}
+	a.f.unsure = false
+	clear(a.f.sure)
+	return out, nil
 }
 
 // sameFile is another for any other file, and the same after a new name.
@@ -416,7 +492,7 @@ func (a attrs) Remove(key, old string) error {
 
 func (a attrs) set(key string, all map[string][]byte, old string) (yggsync.Item, error) {
 	f := a.f
-	r, err := f.open()
+	r, err := a.open()
 	if err != nil {
 		return yggsync.Item{}, err
 	}
@@ -479,6 +555,9 @@ func (f *Folder) apply(r *os.Root, key string, fi fs.FileInfo, all map[string][]
 	delete(f.state.Held, key)
 	delete(f.state.Early, key)
 	delete(f.state.None, key)
+	if f.unsure {
+		f.sure[key] = true
+	}
 	if all != nil && len(all) == 0 { // of a merge: both sides have taken away all
 		f.state.None[key] = true
 	}
@@ -513,7 +592,7 @@ func (f *Folder) apply(r *os.Root, key string, fi fs.FileInfo, all map[string][]
 		if got, ok := now[k]; !f.ours(k) {
 			f.hold(key, k, held{Value: v})
 		} else if !ok || !bytes.Equal(got, v) {
-			f.hold(key, k, held{Value: v, Has: ok, Seen: got})
+			f.hold(key, k, held{Value: v, Has: ok, Seen: got, Tried: true})
 		}
 	}
 	_, shut := now[attrPrivate]
@@ -537,6 +616,9 @@ func (f *Folder) apply(r *os.Root, key string, fi fs.FileInfo, all map[string][]
 // for this device alone. f.mu is held.
 func (f *Folder) private(key string, fi fs.FileInfo) bool {
 	h, ok := f.state.Held[key][attrPrivate]
+	if !ok && f.unsure && !f.sure[key] {
+		return false
+	}
 	if !f.ours(attrPrivate) {
 		return ok && !h.Not
 	}

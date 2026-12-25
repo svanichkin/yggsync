@@ -84,6 +84,11 @@ func (f *Folder) Old() ([]Old, error) {
 // Restore puts an old version back in its place, on every device. The one
 // there is put aside in its turn.
 func (f *Folder) Restore(ctx context.Context, o Old) error {
+	done, err := f.change(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
 	p, err := filepath.Rel(f.dir, o.File)
 	if err != nil {
 		return err
@@ -143,6 +148,9 @@ func (f *Folder) bring(ctx context.Context, from, key string, at time.Time, stam
 		f.mu.Lock()
 		if f.state.Held[key][attrPrivate].Not {
 			f.drop(key, attrPrivate)
+		}
+		if f.unsure {
+			f.sure[key] = true
 		}
 		f.mu.Unlock()
 	}

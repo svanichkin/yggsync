@@ -160,7 +160,6 @@ type collection struct {
 	notes []note                      // to be told of by unlock
 
 	reminded bool        // remindedLocked has told
-	anew     time.Time   // when a peer that asked past the end had the index begun anew
 	closed   bool        // Unshare, Close
 	away     atomic.Bool // ErrAway
 }
@@ -770,6 +769,7 @@ func (n *Node) lookLocked(c *collection, key string, told bool) error {
 		if c.waitsLocked(e, "") || n.loopsLocked(c, e, "", "") {
 			return errWaits
 		}
+		c.idx.goesOn(e.Version)
 		return n.setLocked(c, entry{Own: true, Record: Record{
 			Key: key, Version: e.Version.bump(c.idx.writer, n.now()), Deleted: true, Modified: n.now().UnixMilli(),
 		}}, nil)
@@ -825,6 +825,9 @@ func (n *Node) lookLocked(c *collection, key string, told bool) error {
 		return err
 	}
 	r := Record{Key: key, Size: it.Size, Meta: it.Meta, Modified: it.Modified, Private: it.Private, Blocks: blocks}
+	if e != nil {
+		c.idx.goesOn(e.Version)
+	}
 	writer := c.idx.writer
 	if r.Modified == 0 {
 		r.Modified = n.now().UnixMilli()

@@ -329,10 +329,9 @@ func (n *Node) page(c *collection, a indexAsk) (*indexPage, error) {
 		return nil, errGone
 	}
 	if a.Epoch == c.idx.epoch && a.After > c.idx.seq {
-		if time.Since(c.anew) < time.Minute { // it was begun anew just now: nobody can have more of it
+		if c.idx.begun { // in this opening: nobody can have more of it
 			return nil, errGone
 		}
-		c.anew = time.Now()
 		n.restoredLocked(c)
 	}
 	if a.Epoch != c.idx.epoch {

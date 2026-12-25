@@ -13,6 +13,10 @@ import (
 // before. A writer's numbers for a key only go up.
 type Version map[string]uint64
 
+// maxNumber is the highest number a version may have. By the clock none comes near
+// it: only a device that turned bad gives it.
+const maxNumber = 1 << 53
+
 // found is the end of a writer's name for what the first look into a source
 // found, of a time that is not known: a change of a known time wins over it.
 const found = "?"
@@ -70,6 +74,8 @@ func (v Version) join(o Version) Version {
 // bump is v and one more change by writer. The number is the clock's
 // milliseconds where they are ahead: an index put back from a backup does not
 // give out again the numbers it gave before.
+//
+// One that is at maxNumber already goes on no more: see index.goesOn.
 func (v Version) bump(writer string, now time.Time) Version {
 	b := v.join(nil)
 	b[writer] = max(b[writer]+1, uint64(max(now.UnixMilli(), 0)))

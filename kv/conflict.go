@@ -50,7 +50,7 @@ func answers(earlier, later yggsync.Item) bool {
 
 // copy is yggsync.Options.Copy.
 func (o Options) copy(earlier, later yggsync.Item) string {
-	if IsConflict(earlier.Key) || answers(earlier, later) {
+	if IsConflict(earlier.Key) {
 		return ""
 	}
 	rule := o.Conflict
@@ -66,6 +66,9 @@ func (o Options) copy(earlier, later yggsync.Item) string {
 		if n := o.Form.beside(earlier.Key, earlier.Modified); n != "" {
 			return n
 		} // no key for it: it waits
+	}
+	if answers(earlier, later) {
+		return ""
 	}
 	return fmt.Sprint(Prefix, earlier.Modified, "-", later.Modified, "/", earlier.Key)
 }
@@ -134,7 +137,12 @@ func Value(v []byte) Answer { return Answer{3, v} }
 
 // Resolve ends a conflict on every device. Of one resolved already, here or on
 // another device, it is fs.ErrNotExist.
-func (s *Store) Resolve(c Unresolved, a Answer) error { return s.resolve(c, a, nil) }
+func (s *Store) Resolve(c Unresolved, a Answer) error {
+	if err := s.node.Changed(context.Background(), s.name); err != nil { // closed: the store is not used any more
+		return err
+	}
+	return s.resolve(c, a, nil)
+}
 
 func (s *Store) resolve(c Unresolved, a Answer, as func() error) error {
 	key, name, value := c.Key, c.name, a.value
