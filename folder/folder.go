@@ -98,11 +98,13 @@ type Folder struct {
 	stop   context.CancelFunc
 	lock   io.Closer
 	ended  sync.WaitGroup
+	close  func() error // once
 
 	unsolved chan struct{} // there may be something for the Resolver
 
 	mu        sync.Mutex // the folder's changes, and all below
 	probed    bool
+	walked    bool              // disk is of what is there
 	anyCase   bool              // the disk takes "A" and "a" for one
 	noExec    bool              // it keeps no "executable"
 	doubles   bool              // macOS keeps attributes in files beside (isDouble)
@@ -249,12 +251,14 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 	if err != nil {
 		return nil, err
 	}
+	files := n.Unsharer(name)
 	// Attributes this system does not keep were in the state: with it lost they
 	// are asked of the others.
 	err = n.Share(name+"#attrs", attrs{f}, yggsync.Options{Conflict: yggsync.Newest, Merge: mergeAttrs, Anew: anew || !whole})
 	if err != nil {
-		return nil, errors.Join(err, n.Unshare(name))
+		return nil, errors.Join(err, files())
 	}
+	attributes := n.Unsharer(name + "#attrs")
 	if anew {
 		err = os.MkdirAll(filepath.Join(dir, service), 0o700)
 		if err == nil {
@@ -265,7 +269,7 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 			err = disk.Write(known, []byte(f.id))
 		}
 		if err != nil {
-			return nil, errors.Join(err, n.Unshare(name), n.Unshare(name+"#attrs"))
+			return nil, errors.Join(err, files(), attributes())
 		}
 	}
 	if noLock != nil {
@@ -273,6 +277,13 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 	}
 	ctx, stop := context.WithCancel(context.Background())
 	f.stop = stop
+	f.close = sync.OnceValue(func() error {
+		f.stop()
+		f.ended.Wait()
+		err := errors.Join(files(), attributes())
+		_ = f.lock.Close() // of a file nothing was written to
+		return err
+	})
 	f.clean()
 	_ = f.Scan(ctx) // told to Config.OnError, or waited for; and looked at again
 	if opts.Resolver != nil {
@@ -480,14 +491,9 @@ func Forget(n *yggsync.Node, name string) error {
 	return nil
 }
 
-// Close ends the sharing. The files stay.
-func (f *Folder) Close() error {
-	f.stop()
-	f.ended.Wait()
-	err := errors.Join(f.node.Unshare(f.name), f.node.Unshare(f.name+"#attrs"))
-	_ = f.lock.Close() // closed already, if Close was called before
-	return err
-}
+// Close ends the sharing. The files stay. Called again it gives the same error,
+// and does nothing to one shared since under the same name.
+func (f *Folder) Close() error { return f.close() }
 
 // flush has all that was done be on the disk.
 func (f *Folder) flush() error {
@@ -567,15 +573,22 @@ func (f *Folder) clean() {
 	}
 }
 
+// list is what could be read of the folder: for what is only cleared away.
 func list(r *os.Root, dir string) []fs.DirEntry {
-	d, err := r.Open(dir)
-	if err != nil {
-		return nil
-	}
-	defer d.Close()
-	es, _ := d.ReadDir(-1)
+	es, _ := entries(r, dir)
 	return es
 }
+
+func entries(r *os.Root, dir string) ([]fs.DirEntry, error) {
+	d, err := r.Open(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer d.Close()
+	return readDir(d)
+}
+
+var readDir = func(d *os.File) ([]fs.DirEntry, error) { return d.ReadDir(-1) } // tests have it fail
 
 // removeAll is r.RemoveAll, of locked files too.
 func removeAll(r *os.Root, p string) {

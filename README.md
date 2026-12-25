@@ -67,7 +67,9 @@ s.Changed("theme")
 
 The package keeps no values of its own. Values are up to 1 MiB each and come one by one:
 what must change together is to be one value. A store that is empty when it is
-shared, and was not before, is taken for lost and filled from the others.
+shared, and was not before, is taken for lost and filled from the others. If it
+had something before and cannot list its keys now (it is locked, or away),
+`kv.Share` returns the error and shares nothing: call it again later.
 
 **Rows here, files there.** Devices may keep one collection in different ways:
 a folder on one, a database on another. `kv.Form` turns a row into the file and
@@ -130,6 +132,8 @@ err = n.Serve(ctx)             // or for good: answers, redials, tells of change
 
 `OnChange` and `OnError` may ask the node anything. Call `Close`, `Unshare`,
 `Pull` and `Sync` from them in a goroutine only: those wait for them to return.
+`Close` may be called more than once: each call waits for the same end and gives
+the same error.
 `Dir` must be neither inside a shared folder nor around one
 (`folder.ErrOverlap`): the device's key is in it.
 

@@ -380,7 +380,9 @@ func (t *Text) write(ctx context.Context) {
 	}
 }
 
-// Close writes what is not written, and ends the sharing.
+// Close writes what is not written, and ends the sharing. After an error it may
+// be called again, to write what the store did not take. It does nothing to
+// documents shared since under the same name.
 func (t *Text) Close() error {
 	t.mu.Lock()
 	t.closed = true

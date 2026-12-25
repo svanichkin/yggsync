@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -35,7 +36,9 @@ type app struct {
 }
 
 func newSource(kv KV, lock sync.Locker) source {
-	return source{kv, lock, &times{at: map[string]timeOf{}, awaited: map[string]bool{}}, make(chan struct{}, 1)}
+	s := source{kv: kv, lock: lock, times: &times{at: map[string]timeOf{}, awaited: map[string]bool{}}, unsolved: make(chan struct{}, 1), ready: new(atomic.Bool)}
+	s.ready.Store(true)
+	return s
 }
 
 func newApp() *app { return &app{vals: map[string]string{}} }
@@ -213,9 +216,11 @@ func TestErrors(t *testing.T) {
 		}
 		b.Changed("k")
 		must(t, b.Close())
-		b = share(t, b.n, b.app, Options{})
+		if _, got := Share(b.n, "test", b.app, Options{}); !errors.Is(got, err) {
+			t.Fatal("whether it is lost, nobody knows: ", got)
+		}
 		b.fail(nil)
-		must(t, b.Scan(t.Context()))
+		b = share(t, b.n, b.app, Options{})
 		a.put(t, "l", "two")
 		sourcetest.Exchange(t, a.n, b.n)
 		want(t, a, map[string]string{"k": "one", "l": "two"})

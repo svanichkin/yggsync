@@ -552,7 +552,8 @@ func (f *Folder) settled(key string) {
 
 // empty is whether nothing is in the folder but the system's own files.
 func (f *Folder) empty(r *os.Root, key string) bool {
-	return !slices.ContainsFunc(list(r, f.at(key)), func(e fs.DirEntry) bool { return e.IsDir() || !junk(e.Name()) })
+	es, err := entries(r, f.at(key))
+	return err == nil && !slices.ContainsFunc(es, func(e fs.DirEntry) bool { return e.IsDir() || !junk(e.Name()) })
 }
 
 // passing is of a folder that is on the disk only for what is in it: to the

@@ -299,11 +299,11 @@ func (n *Node) History() iter.Seq2[Event, error] {
 func (n *Node) Trim() error {
 	devices := n.Devices()
 	n.mu.Lock()
-	cols := map[string]*collection{}
-	for name, c := range n.cols {
-		cols[name] = c
-	}
+	cols, lost := maps.Clone(n.cols), n.self.Lost
 	n.mu.Unlock()
+	if lost {
+		return nil
+	}
 	before := n.now().Add(-n.cfg.Keep).UnixMilli()
 	have, err := n.haveApart(cols, devices) // by collection: what all the devices have
 	if err != nil {
@@ -323,12 +323,22 @@ func (n *Node) Trim() error {
 		h, known := have[e.Change.Collection]
 		return e.At < before && (!known || e.Seq <= h)
 	}))
+	// Of a collection given up nothing is left some day, and it needs no mark.
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if left := n.journal.collections(); !n.closed {
+		errs = append(errs, n.setForgottenLocked(slices.DeleteFunc(slices.Clone(n.self.Forgotten), func(s string) bool { return !slices.Contains(left, s) })))
+	}
 	return errors.Join(errs...)
 }
 
 // haveApart is what all the devices have of the collections that are in the
-// journal and are not shared now, by their indexes. One with none was given up.
+// journal and are not shared now, by their indexes. One with none has nothing to
+// say it by: nothing of it goes, unless it was given up (Forget).
 func (n *Node) haveApart(shared map[string]*collection, devices []string) (map[string]uint64, error) {
+	n.mu.Lock()
+	forgotten := n.self.Forgotten
+	n.mu.Unlock()
 	have := map[string]uint64{}
 	for _, name := range n.journal.collections() {
 		if shared[name] != nil {
@@ -337,6 +347,9 @@ func (n *Node) haveApart(shared map[string]*collection, devices []string) (map[s
 		path := n.indexPath(name)
 		data, err := os.ReadFile(path)
 		if errors.Is(err, fs.ErrNotExist) {
+			if !slices.Contains(forgotten, name) {
+				have[name] = 0
+			}
 			continue
 		}
 		if err != nil {
@@ -363,14 +376,36 @@ func (n *Node) Forget(name string) error {
 	if n.cols[name] != nil {
 		return fmt.Errorf("yggsync: %q is shared", name)
 	}
-	var errs []error
-	for _, in := range []string{"base", "tmp"} {
-		of, _ := filepath.Glob(filepath.Join(n.cfg.Dir, in, short(name)+"-*"))
-		for _, p := range of {
-			errs = append(errs, os.Remove(p))
+	// Written down before the index goes: one that is only lost gives up nothing.
+	if slices.Contains(n.journal.collections(), name) {
+		if err := n.markForgottenLocked(name, true); err != nil {
+			return err
 		}
 	}
-	return errors.Join(append(errs, ignore(os.Remove(n.indexPath(name)), fs.ErrNotExist))...)
+	return errors.Join(n.clear("base", name), n.clear("tmp", name), ignore(os.Remove(n.indexPath(name)), fs.ErrNotExist))
+}
+
+// markForgottenLocked notes in device.json that a collection was given up, or
+// that it is shared again.
+func (n *Node) markForgottenLocked(name string, forgotten bool) error {
+	all := slices.DeleteFunc(slices.Clone(n.self.Forgotten), func(s string) bool { return s == name })
+	if forgotten {
+		all = append(all, name)
+	}
+	return n.setForgottenLocked(all)
+}
+
+func (n *Node) setForgottenLocked(all []string) error {
+	was, unsaved := n.self.Forgotten, n.unsaved
+	if len(all) == len(was) {
+		return nil
+	}
+	n.self.Forgotten = all
+	err := n.saveLocked()
+	if err != nil {
+		n.self.Forgotten, n.unsaved = was, unsaved
+	}
+	return err
 }
 
 func (n *Node) indexPath(name string) string {

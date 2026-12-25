@@ -112,7 +112,7 @@ func (f *Folder) native(r *os.Root, key string, fi fs.FileInfo) (map[string][]by
 	}
 	h, err := r.Open(f.at(key))
 	if err != nil {
-		return nil, f.lost(r, err)
+		return nil, f.lost(r, key, err)
 	}
 	defer h.Close()
 	all, err := readAttrs(h)

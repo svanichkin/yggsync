@@ -247,3 +247,111 @@ func TestForget(t *testing.T) {
 	meet(t, a, b)
 	same(t, map[string]string{"f": "1", "g": "2"}, a, b)
 }
+
+// Closed again, it ends nothing of the one shared since: neither its files, nor
+// their attributes, nor its lock.
+func TestClosedAgain(t *testing.T) {
+	n, _ := heard(t, t.TempDir())
+	dir := t.TempDir()
+	open := func() *Folder {
+		t.Helper()
+		f, err := Share(n, "docs", dir, Options{})
+		must(t, err)
+		return f
+	}
+	one := open()
+	got := make(chan error, 4)
+	for range cap(got) {
+		go func() { got <- one.Close() }()
+	}
+	for range cap(got) {
+		must(t, <-got)
+	}
+	two := open()
+	must(t, one.Close())
+	must(t, two.Scan(ctx))
+	other, _ := heard(t, t.TempDir())
+	if _, err := Share(other, "docs", dir, Options{}); !errors.Is(err, yggsync.ErrInUse) {
+		t.Fatal(err)
+	}
+	must(t, errors.Join(n.Unshare("docs"), n.Unshare("docs#attrs"))) // the app's own way
+	must(t, two.Close())
+	three := open()
+	must(t, errors.Join(one.Close(), two.Close()))
+	must(t, three.Scan(ctx))
+	must(t, errors.Join(n.Close(), three.Close(), three.Close()))
+}
+
+// A disk to which "A" and "a" are one is asked for the names there: when they
+// cannot be read, nobody knows whether the file is there, and it is not deleted.
+func TestNamesUnreadable(t *testing.T) {
+	a, b := two(t, Options{})
+	a.write("d/f", "1")
+	meet(t, a, b)
+	b.mu.Lock()
+	b.anyCase = true
+	b.mu.Unlock()
+	b.scan()
+	was := readDir
+	defer func() { readDir = was }()
+	no := errors.New("the disk does not answer")
+	some := false
+	readDir = func(d *os.File) ([]fs.DirEntry, error) {
+		es, err := was(d)
+		if !slices.ContainsFunc(es, func(e fs.DirEntry) bool { return e.Name() == "f" }) {
+			return es, err
+		}
+		if some {
+			return es[:0], no
+		}
+		return nil, no
+	}
+	for range 2 {
+		b.mu.Lock()
+		clear(b.exact)
+		b.mu.Unlock()
+		if err := b.Scan(ctx); !errors.Is(err, no) {
+			t.Fatal(err)
+		}
+		if got := b.n.Items("docs"); len(got) != 2 {
+			t.Fatal("taken for deleted: ", got)
+		}
+		b.mu.Lock()
+		r := must2(b.open())
+		if b.empty(r, "d") {
+			t.Error("a folder that cannot be read is said to be empty")
+		}
+		r.Close()
+		b.mu.Unlock()
+		some = true
+	}
+	readDir = was
+	meet(t, a, b)
+	same(t, map[string]string{"d/": "", "d/f": "1"}, a, b)
+}
+
+// Until the folder was looked through, a name may be there in another form of
+// Unicode, that the disk alone does not find: it is not said to be deleted.
+func TestNotWalked(t *testing.T) {
+	a := open(t, "a", t.TempDir(), t.TempDir(), Options{})
+	walked := func(yes bool) {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		a.walked = yes
+	}
+	c := content{a.Folder}
+	walked(false)
+	_, err := c.Stat("й.txt")
+	fails(t, err, errNotWalked)
+	_, err = c.Stat("д/й/f")
+	fails(t, err, errNotWalked)
+	_, err = c.Stat("f.txt")
+	fails(t, err, fs.ErrNotExist)
+	_, err = c.Put(yggsync.Item{Key: "й.txt", Size: 1}, strings.NewReader("1"), "")
+	fails(t, err, errNotWalked)
+	a.scan()
+	_, err = c.Stat("й.txt")
+	fails(t, err, fs.ErrNotExist)
+	_, err = c.Put(yggsync.Item{Key: "й.txt", Size: 1}, strings.NewReader("1"), "")
+	must(t, err)
+}

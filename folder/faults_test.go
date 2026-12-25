@@ -142,9 +142,6 @@ func TestShareRefused(t *testing.T) {
 		t.Fatal("two folders of one name")
 	}
 	must(t, f.Close())
-	if f.Close() == nil {
-		t.Fatal("closed twice")
-	}
 	// While it is away, all that is asked of it says so.
 	f, err = Share(n, "docs", good, Options{})
 	must(t, err)

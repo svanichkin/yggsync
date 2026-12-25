@@ -159,22 +159,25 @@ func (f *Folder) at(key string) string {
 }
 
 // isExact is whether the name on the disk is the key's to the letter, on a
-// disk to which "A" and "a" are one. f.mu is held.
-func (f *Folder) isExact(r *os.Root, key string) bool {
+// disk to which "A" and "a" are one. An error: that is not known. f.mu is held.
+func (f *Folder) isExact(r *os.Root, key string) (bool, error) {
 	if !f.anyCase || f.exact[key] {
-		return true
+		return true, nil
 	}
 	dir := path.Dir(key)
-	for _, e := range list(r, f.at(dir)) {
+	es, err := entries(r, f.at(dir))
+	for _, e := range es {
 		if norm.NFC.String(e.Name()) == path.Base(key) {
-			if dir != "." && !f.isExact(r, dir) {
-				return false
+			if dir != "." {
+				if ok, err := f.isExact(r, dir); !ok {
+					return false, err
+				}
 			}
 			f.exact[key] = true
-			return true
+			return true, nil
 		}
 	}
-	return false
+	return false, err
 }
 
 // lstat is what is at the key: fs.ErrNotExist only when the folder is there and
@@ -187,7 +190,7 @@ func (f *Folder) lstat(r *os.Root, key string) (fs.FileInfo, error) {
 		}
 		fi, err := r.Lstat(f.at(key[:i]))
 		if err != nil {
-			return nil, f.lost(r, err)
+			return nil, f.lost(r, key, err)
 		}
 		if fi.Mode()&fs.ModeSymlink != 0 {
 			return nil, yggsync.ErrIgnored // what is behind a link is not of the folder
@@ -198,9 +201,11 @@ func (f *Folder) lstat(r *os.Root, key string) (fs.FileInfo, error) {
 	}
 	fi, err := r.Lstat(f.at(key))
 	if err != nil {
-		return nil, f.lost(r, err)
+		return nil, f.lost(r, key, err)
 	}
-	if !f.isExact(r, key) {
+	if ok, err := f.isExact(r, key); err != nil {
+		return nil, f.lost(r, key, err)
+	} else if !ok {
 		return nil, fs.ErrNotExist
 	}
 	if !fi.IsDir() && !fi.Mode().IsRegular() {
@@ -209,12 +214,17 @@ func (f *Folder) lstat(r *os.Root, key string) (fs.FileInfo, error) {
 	return fi, nil
 }
 
+var errNotWalked = errors.New("folder: not looked through yet: the file may be there under a name in another form of Unicode")
+
 // lost tells an item that is not there from a folder that is not.
-func (f *Folder) lost(r *os.Root, err error) error {
+func (f *Folder) lost(r *os.Root, key string, err error) error {
 	if away := f.here(r); away != nil {
 		return away
 	}
 	if errors.Is(err, fs.ErrNotExist) || notFolder(err) {
+		if !f.walked && !norm.NFD.IsNormalString(key) {
+			return errNotWalked
+		}
 		return fs.ErrNotExist
 	}
 	return err
@@ -246,7 +256,7 @@ func (f *Folder) walk(ctx context.Context, r *os.Root) (*tree, error) {
 		if err != nil {
 			return err
 		}
-		es, err := d.ReadDir(-1)
+		es, err := readDir(d)
 		d.Close()
 		if err != nil {
 			return err
@@ -316,10 +326,10 @@ func (f *Folder) walk(ctx context.Context, r *os.Root) (*tree, error) {
 		return nil
 	}
 	if err := walk(r, "", ""); err != nil {
-		return nil, f.lost(r, err)
+		return nil, f.lost(r, "", err)
 	}
 	f.mu.Lock()
-	f.disk, f.exact = disk, exact
+	f.disk, f.exact, f.walked = disk, exact, true
 	f.mu.Unlock()
 	return t, nil
 }

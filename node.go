@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -131,6 +132,8 @@ type Node struct {
 	self     self
 	unsaved  bool // self is not on the disk as it is here
 	closed   bool
+	closing  sync.Once
+	closeErr error           // what Close gives, each time
 	ctx      context.Context // ends with Close
 	end      context.CancelFunc
 	budgets  map[string]*budget // by device, while it has sessions
@@ -149,6 +152,9 @@ type collection struct {
 	keyMu sync.Mutex
 	turns map[string]*turns
 	uses  *uses
+	// finish ends the sharing, once; whoever calls it, it returns when the
+	// source is not used any more, and gives the same error.
+	finish func() error
 
 	tell  func(key string, err error) // to Config.OnError
 	notes []note                      // to be told of by unlock
@@ -320,6 +326,9 @@ func Open(cfg Config) (node *Node, err error) {
 	if damage != nil && cfg.OnError != nil {
 		cfg.OnError("", "", damage)
 	}
+	if n.self.Lost && cfg.OnError != nil {
+		cfg.OnError("", "", errLost)
+	}
 	parts, _ := os.ReadDir(filepath.Join(cfg.Dir, "tmp"))
 	for _, p := range parts {
 		if i, err := p.Info(); err == nil && time.Since(i.ModTime()) > partLife {
@@ -364,16 +373,18 @@ func (n *Node) Dir() string { return n.cfg.Dir }
 // of the devices, that could not be written down since: one taken out (Remove)
 // is there again after the next Open. When it returns no source is used any
 // more, and nothing of Config.Dir: what is asked of the node after it changes
-// nothing (ErrClosed).
+// nothing (ErrClosed). Called again, or by two at a time, it waits for that same
+// end, and gives the same error. It is not to be called from a source's own
+// methods, nor from Config's.
 func (n *Node) Close() error {
+	n.closing.Do(func() { n.closeErr = n.close() })
+	return n.closeErr
+}
+
+func (n *Node) close() error {
 	n.mu.Lock()
-	var ss []*Session
-	for s := range n.sessions {
-		ss = append(ss, s)
-	}
-	cols := n.cols
-	n.cols = map[string]*collection{}
-	first := !n.closed
+	ss := slices.Collect(maps.Keys(n.sessions))
+	cols := slices.Collect(maps.Values(n.cols))
 	n.closed = true
 	n.mu.Unlock()
 	n.end()
@@ -386,17 +397,15 @@ func (n *Node) Close() error {
 	}
 	var err error
 	for _, c := range cols {
-		err = errors.Join(err, c.close())
+		err = errors.Join(err, c.finish())
 	}
-	if first { // later another Node may have the folder
-		n.mu.Lock()
-		if n.unsaved {
-			err = errors.Join(err, n.writeLocked())
-		}
-		n.mu.Unlock()
+	n.mu.Lock()
+	if n.unsaved {
+		err = errors.Join(err, n.writeLocked())
 	}
+	n.mu.Unlock()
 	err = errors.Join(err, n.journal.close())
-	_ = n.lock.Close() // closed already, if Close was called before
+	_ = n.lock.Close() // of a file nothing was written to
 	return err
 }
 
@@ -409,15 +418,16 @@ func (n *Node) Share(name string, src Source, opts Options) error {
 	if !utf8.ValidString(name) {
 		return fmt.Errorf("yggsync: the name %q is not UTF-8", name)
 	}
-	c, lost, err := n.share(name, src, opts)
-	if lost != nil {
-		n.failed(c, "", lost)
+	c, wrong, err := n.share(name, src, opts)
+	if wrong != nil {
+		n.failed(c, "", wrong)
 	}
 	return err
 }
 
-// share is Share; lost: what the journal should have, and has not.
-func (n *Node) share(name string, src Source, opts Options) (c *collection, lost, err error) {
+// share is Share; wrong is to be told of, and stops nothing: the journal has not
+// what it should have, or a file nobody needs could not be deleted.
+func (n *Node) share(name string, src Source, opts Options) (c *collection, wrong, err error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if n.closed {
@@ -428,6 +438,9 @@ func (n *Node) share(name string, src Source, opts Options) (c *collection, lost
 	}
 	dir := short(name)
 	file := n.indexPath(name)
+	if err := n.markForgottenLocked(name, false); err != nil {
+		return nil, nil, err
+	}
 	if opts.Anew {
 		if err := ignore(os.Remove(file), fs.ErrNotExist); err != nil {
 			return nil, nil, err
@@ -441,10 +454,7 @@ func (n *Node) share(name string, src Source, opts Options) (c *collection, lost
 		idx.before = f.Flush
 	}
 	if idx.fresh { // the journal's entries are of the numbers before
-		olds, _ := filepath.Glob(filepath.Join(n.cfg.Dir, "base", dir+"-*"))
-		for _, p := range olds { // nobody knows what of by now
-			_ = os.Remove(p)
-		}
+		wrong = n.clear("base", name) // nobody knows what of by now
 		idx.seq = max(idx.seq, n.journal.seq(name))
 		if err := idx.rewrite(); err != nil {
 			return nil, nil, err
@@ -452,14 +462,35 @@ func (n *Node) share(name string, src Source, opts Options) (c *collection, lost
 	}
 	c = &collection{name: name, dir: dir, src: src, opts: opts, idx: idx, keys: map[string]*keyLock{}, turns: map[string]*turns{}, uses: newUses()}
 	c.tell = func(key string, err error) { n.failed(c, key, err) }
+	c.finish = sync.OnceValue(func() error {
+		c.uses.stop()
+		err := errors.Join(c.close(), n.journal.flush())
+		n.mu.Lock()
+		defer n.mu.Unlock()
+		delete(n.cols, name) // until now nobody shares it anew: the index is one
+		return err
+	})
 	n.cols[name] = c
 	if own := idx.seen[n.address]; own.Entry > 0 {
 		if err := n.journal.has(own.Entry, own.Hash); err != nil {
 			c.reminded = true
-			lost = err
+			wrong = errors.Join(wrong, err)
 		}
 	}
-	return c, lost, nil
+	return c, wrong, nil
+}
+
+// clear deletes the files of a collection in a folder of the node's own.
+func (n *Node) clear(in, name string) error {
+	in = filepath.Join(n.cfg.Dir, in)
+	files, err := os.ReadDir(in) // not a pattern: Config.Dir may have any name
+	errs := []error{ignore(err, fs.ErrNotExist)}
+	for _, f := range files {
+		if strings.HasPrefix(f.Name(), short(name)+"-") {
+			errs = append(errs, ignore(os.Remove(filepath.Join(in, f.Name())), fs.ErrNotExist))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Unshare ends the sharing of a collection on this device. When it returns,
@@ -467,19 +498,18 @@ func (n *Node) share(name string, src Source, opts Options) (c *collection, lost
 // on from there. It waits for what is being done with the source, so it is not
 // to be called from the source's own methods, nor from Config's. For good:
 // Forget.
-func (n *Node) Unshare(name string) error {
-	c := n.collection(name)
-	if c == nil {
-		return fmt.Errorf("yggsync: %q is not shared", name)
-	}
-	c.uses.stop()
-	err := errors.Join(c.close(), n.journal.flush())
+func (n *Node) Unshare(name string) error { return n.Unsharer(name)() }
+
+// Unsharer is Unshare of the collection as it is shared now, for a package with
+// a source of its own: it ends that sharing alone, once. Called again, or after
+// Close, it gives the same error; one shared since under the same name stays.
+func (n *Node) Unsharer(name string) func() error {
 	n.mu.Lock()
-	if n.cols[name] == c { // until now nobody shares it anew: the index is one
-		delete(n.cols, name)
+	defer n.mu.Unlock()
+	if c := n.cols[name]; c != nil {
+		return c.finish
 	}
-	n.mu.Unlock()
-	return err
+	return func() error { return fmt.Errorf("yggsync: %q is not shared", name) }
 }
 
 // close ends the collection, when nothing uses its source.
@@ -750,21 +780,27 @@ func (n *Node) lookLocked(c *collection, key string, told bool) error {
 	if err := checkItem(it); err != nil {
 		return err
 	}
+	var blocks []byte
 	f, err := c.src.Open(key)
-	if err != nil {
-		if errors.Is(err, ErrAway) {
-			c.away.Store(true)
-		}
-		return ignore(err, fs.ErrNotExist)
+	if err == nil {
+		defer f.Close()
+		blocks, err = hashBlocks(sectionOf(f, it.Size), it.Size)
 	}
-	defer f.Close()
-	blocks, err := hashBlocks(sectionOf(f, it.Size), it.Size)
-	again, err2 := c.src.Stat(key)
-	switch {
-	case errors.Is(err2, fs.ErrNotExist) || err2 == nil && again.Stamp != it.Stamp:
-		return nil // changed under our eyes
-	case err2 != nil:
-		err = err2
+	if !errors.Is(err, ErrAway) {
+		// It may have been changed under our eyes, or be gone: Open alone does
+		// not say so.
+		again, err2 := c.src.Stat(key)
+		switch {
+		case errors.Is(err2, fs.ErrNotExist):
+			if e == nil {
+				c.idx.read(key) // as above
+			}
+			return nil
+		case err2 == nil && again.Stamp != it.Stamp:
+			return nil
+		case err2 != nil:
+			err = err2
+		}
 	}
 	if err != nil {
 		if errors.Is(err, ErrAway) {

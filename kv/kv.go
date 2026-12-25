@@ -21,9 +21,11 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/svanichkin/yggsync"
@@ -112,10 +114,14 @@ type Store struct {
 	wake    chan struct{}
 	stop    context.CancelFunc
 	stopped chan struct{}
+	close   func() error // once
 }
 
 // Share keeps store the same on all the devices that share one of that name.
-// What was changed in it since the last time is found at once.
+// What was changed in it since the last time is found at once. A store that had
+// something the last time has to be there: if its Keys fail, that is the error
+// (yggsync.ErrAway too), for one that lost its values cannot be told from one
+// that has them. Nothing is shared then, sent or deleted: Share it again later.
 func Share(n *yggsync.Node, name string, store KV, opts Options) (*Store, error) {
 	if opts.Lock == nil {
 		opts.Lock = new(sync.Mutex)
@@ -135,29 +141,47 @@ func Share(n *yggsync.Node, name string, store KV, opts Options) (*Store, error)
 	}
 	form := opts.Form.whole()
 	opts.Form = &form
-	own := source{kv: store, lock: opts.Lock, times: &times{at: map[string]timeOf{}, awaited: map[string]bool{}}, unsolved: make(chan struct{}, 1)}
+	own := source{
+		kv: store, lock: opts.Lock, times: &times{at: map[string]timeOf{}, awaited: map[string]bool{}}, unsolved: make(chan struct{}, 1),
+		ready: new(atomic.Bool),
+	}
 	var src yggsync.Source = own
 	if flushes {
 		src = flushing{own, flush}
 	}
 	o := yggsync.Options{Copy: opts.copy, Merge: form.merge(opts.Merge), Anew: opts.Anew}
-	err := n.Share(name, src, o)
-	if err == nil && len(n.Items(name)) > 0 {
-		if keys, err2 := store.Keys(); err2 == nil && len(keys) == 0 { // lost
-			o.Anew = true
-			if err = n.Unshare(name); err == nil {
-				err = n.Share(name, src, o)
-			}
-		}
-	}
-	if err != nil {
+	if err := n.Share(name, src, o); err != nil {
 		return nil, err
 	}
+	unshare := n.Unsharer(name)
+	if len(n.Items(name)) > 0 {
+		keys, err := store.Keys()
+		if err != nil {
+			return nil, errors.Join(fmt.Errorf("kv: whether %q has what it had is not known: %w", name, err), unshare())
+		}
+		if len(keys) == 0 { // lost
+			o.Anew = true
+			if err := unshare(); err != nil {
+				return nil, err
+			}
+			if err := n.Share(name, src, o); err != nil {
+				return nil, err
+			}
+			unshare = n.Unsharer(name)
+		}
+	}
+	own.ready.Store(true)
 	ctx, stop := context.WithCancel(context.Background())
 	s := &Store{
 		node: n, name: name, src: own, opts: opts, unsolved: own.unsolved, solving: make(chan struct{}), changed: map[string]bool{}, wake: make(chan struct{}, 1),
 		stop: stop, stopped: make(chan struct{}),
 	}
+	s.close = sync.OnceValue(func() error {
+		s.stop()
+		<-s.stopped
+		<-s.solving
+		return unshare()
+	})
 	go s.look(ctx)
 	// What could not be read is told to Config.OnError, and looked at again.
 	_ = s.Scan(ctx)
@@ -217,13 +241,10 @@ func (s *Store) tell() {
 // Options.Lock held, nor from the store's own methods.
 func (s *Store) Scan(ctx context.Context) error { return s.node.Scan(ctx, s.name) }
 
-// Close ends the sharing: the store is not used any more when it returns.
-func (s *Store) Close() error {
-	s.stop()
-	<-s.stopped
-	<-s.solving
-	return s.node.Unshare(s.name)
-}
+// Close ends the sharing: the store is not used any more when it returns. Called
+// again it gives the same error, and does nothing to one shared since under the
+// same name.
+func (s *Store) Close() error { return s.close() }
 
 // source is a KV as the core sees it. A value's Stamp is its hash.
 type source struct {
@@ -231,6 +252,16 @@ type source struct {
 	lock     sync.Locker
 	times    *times
 	unsolved chan struct{}
+	ready    *atomic.Bool // Share has seen that the store has what it had
+}
+
+// there is nil when the store may be asked: one that is lost would tell a
+// device in touch already that all of it was deleted.
+func (s source) there() error {
+	if !s.ready.Load() {
+		return yggsync.ErrAway
+	}
+	return nil
 }
 
 type flusher interface{ Flush() error }
@@ -249,6 +280,9 @@ func item(key string, value []byte) (yggsync.Item, error) {
 }
 
 func (s source) get(key string) (yggsync.Item, []byte, error) {
+	if err := s.there(); err != nil {
+		return yggsync.Item{}, nil, err
+	}
 	b, ok, err := s.kv.Get(key)
 	if err == nil && !ok {
 		err = fs.ErrNotExist
@@ -269,6 +303,9 @@ func (s source) get(key string) (yggsync.Item, []byte, error) {
 }
 
 func (s source) List(ctx context.Context) ([]yggsync.Item, error) {
+	if err := s.there(); err != nil {
+		return nil, err
+	}
 	keys, err := s.kv.Keys()
 	if err != nil {
 		return nil, err
@@ -307,6 +344,9 @@ func (s source) Open(key string) (yggsync.Content, error) {
 
 // asWas is nil if key is as it was with the stamp old. s.lock is held.
 func (s source) asWas(key, old string) error {
+	if err := s.there(); err != nil {
+		return err
+	}
 	b, ok, err := s.kv.Get(key)
 	if err != nil {
 		return err

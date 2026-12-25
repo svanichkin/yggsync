@@ -182,3 +182,44 @@ func trySync(a, b *yggsync.Node) {
 	_ = sa.Sync(ctx)
 	_ = sb.Pull(ctx)
 }
+
+// TestClosedAgain: it ends nothing of the documents shared since, and writes
+// what the store did not take before.
+func TestClosedAgain(t *testing.T) {
+	n, app := sourcetest.Node(t, "a"), newApp()
+	open := func() *Text {
+		t.Helper()
+		x, err := Share(n, "test", app, Options{Every: time.Hour})
+		must(t, err)
+		return x
+	}
+	one := open()
+	d, err := one.Open("d")
+	must(t, err)
+	must(t, d.Set("text"))
+	bad := errors.New("no")
+	fail := func(err error) {
+		app.mu.Lock()
+		app.err = err
+		app.mu.Unlock()
+	}
+	fail(bad)
+	if err := one.Close(); !errors.Is(err, bad) {
+		t.Fatal(err)
+	}
+	fail(nil)
+	got := make(chan error, 4)
+	for range cap(got) {
+		go func() { got <- one.Close() }()
+	}
+	for range cap(got) {
+		must(t, <-got)
+	}
+	two := open()
+	must(t, one.Close())
+	must(t, n.Scan(t.Context(), "test"))
+	if d, err = two.Open("d"); err != nil || d.String() != "text" {
+		t.Fatal(err, d)
+	}
+	must(t, two.Close())
+}

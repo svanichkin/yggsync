@@ -21,7 +21,14 @@ type self struct {
 	Key     []byte             `json:"key,omitempty"` // the seed of the key made here
 	Devices []string           `json:"devices"`
 	Keys    map[string][]known `json:"keys"` // by address
+	// Forgotten are the collections given up (Forget) that the journal has yet.
+	Forgotten []string `json:"forgotten,omitempty"`
+	// Lost: the file was gone, and the devices with it. Until one is added none
+	// says that it has the history.
+	Lost bool `json:"lost,omitempty"`
 }
+
+var errLost = errors.New("device.json was gone: the devices are to be added again (Add), and until then no history is trimmed")
 
 // known is a key a device signs with.
 type known struct {
@@ -34,7 +41,9 @@ const maxKeys = 16 // of one device: it made itself anew so many times
 func loadSelf(dir string) (self, error) {
 	s := self{Keys: map[string][]known{}}
 	b, err := os.ReadFile(filepath.Join(dir, "device.json"))
-	if errors.Is(err, fs.ErrNotExist) {
+	if errors.Is(err, fs.ErrNotExist) { // the first time, or lost
+		fi, err := os.Stat(filepath.Join(dir, "journal.jsonl"))
+		s.Lost = err == nil && fi.Size() > 0
 		return s, nil
 	}
 	if err == nil {
@@ -100,11 +109,11 @@ func (n *Node) Add(address string) error {
 	if n.devices[a] {
 		return n.savedLocked()
 	}
-	was := n.unsaved
-	n.devices[a] = true
+	was, lost := n.unsaved, n.self.Lost
+	n.devices[a], n.self.Lost = true, false
 	if err := n.saveLocked(); err != nil {
 		delete(n.devices, a)
-		n.unsaved = was
+		n.unsaved, n.self.Lost = was, lost
 		return err
 	}
 	n.seek()
