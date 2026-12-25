@@ -24,12 +24,12 @@ type self struct {
 	Keys    map[string][]known `json:"keys"` // by address
 	// Forgotten are the collections given up (Forget) that the journal has yet.
 	Forgotten []string `json:"forgotten,omitempty"`
-	// Lost: the file was gone, and the devices with it. Until the app says which
+	// Lost: the file was gone, or not whole, and the devices with it. Until the app says which
 	// they are (SetDevices), nobody knows whom the history waits for.
 	Lost bool `json:"lost,omitempty"`
 }
 
-var errLost = errors.New("device.json was gone, and the list of the devices with it: until all of it is given again (SetDevices) no history is trimmed")
+var errLost = errors.New("device.json was gone or damaged, and the list of the devices with it: until all of it is given again (SetDevices) no history is trimmed")
 
 // ErrKeyLost is Open's: Config.Dir has the history of a device, and not the key
 // it signed with: device.json is gone, or Config.Key was given before and is not
@@ -76,6 +76,9 @@ func loadSelf(dir string) (self, error) {
 	if s.Keys == nil {
 		s.Keys = map[string][]known{}
 	}
+	if s.Address == "" || s.Devices == nil { // whole it has both, if of no device
+		s.Lost = used(dir)
+	}
 	return s, nil
 }
 
@@ -90,7 +93,8 @@ func (n *Node) saveLocked() error {
 }
 
 func (n *Node) writeLocked() error {
-	n.self.Devices = slices.Sorted(maps.Keys(n.devices))
+	n.self.Devices = slices.AppendSeq([]string{}, maps.Keys(n.devices)) // [] for none
+	slices.Sort(n.self.Devices)
 	b, err := json.MarshalIndent(n.self, "", "\t")
 	if err != nil {
 		return err

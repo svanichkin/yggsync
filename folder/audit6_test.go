@@ -3,7 +3,6 @@
 package folder
 
 import (
-	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -36,31 +35,6 @@ func (d *device) events() (n int) {
 
 func noTag(name string) bool { return name != tag }
 
-// as006 has the state be as v0.0.6 left it: with no word of "private" of its own,
-// and of the files another device said it of, held as an attribute it does not know.
-func (d *device) as006(said ...string) {
-	d.t.Helper()
-	b, err := os.ReadFile(d.path(stateFile))
-	must(d.t, err)
-	var s state
-	must(d.t, json.Unmarshal(b, &s))
-	s.Private = false
-	for k, h := range s.Held {
-		if h[attrPrivate].Not {
-			delete(h, attrPrivate)
-		}
-		if len(h) == 0 {
-			delete(s.Held, k)
-		}
-	}
-	for _, k := range said {
-		s.Held[k] = map[string]held{attrPrivate: {Value: []byte{}}}
-	}
-	b, err = json.Marshal(s)
-	must(d.t, err)
-	must(d.t, os.WriteFile(d.path(stateFile), b, 0o600))
-}
-
 // What was held for a file is put on it, once this device may: a key is closed, a
 // tag is there.
 func TestHeldPutOnLater(t *testing.T) {
@@ -73,7 +47,7 @@ func TestHeldPutOnLater(t *testing.T) {
 	a.setAttr("d", tag, "blue")
 	a.setAttr("key", tag, "red")
 	meet(t, a, b)
-	must(t, os.Chmod(b.path("key"), 0o644)) // as v0.0.6 made it
+	must(t, os.Chmod(b.path("key"), 0o644)) // here "private" is not taken
 	b.scan()
 	if got := b.attrsOn("key"); len(got) != 0 {
 		t.Fatal(got)
@@ -180,9 +154,9 @@ func TestUmaskFirst(t *testing.T) {
 	}
 }
 
-// Files closed by the umask alone, of the version that did not note it, are not
-// closed on the other devices after it.
-func TestUmaskOfBefore(t *testing.T) {
+// The state was lost, and which files are closed by the umask alone with it: they are
+// not closed on the other devices for that.
+func TestUmaskStateLost(t *testing.T) {
 	a, b := two(t, Options{})
 	skipOddUmask(t, a)
 	a.write("page", "1")
@@ -192,7 +166,7 @@ func TestUmaskOfBefore(t *testing.T) {
 	defer syscall.Umask(syscall.Umask(0o077))
 	meet(t, a, b)
 	b.ends()
-	b.as006("key")
+	must(t, os.Remove(b.path(stateFile)))
 	b = b.begins(Options{})
 	meet(t, a, b)
 	meet(t, a, b)
@@ -226,7 +200,7 @@ func TestUmaskOfBefore(t *testing.T) {
 }
 
 // The attributes come before the first look: what they say is known.
-func TestUmaskOfBeforeTold(t *testing.T) {
+func TestUmaskStateLostTold(t *testing.T) {
 	a, b := two(t, Options{})
 	skipOddUmask(t, a)
 	a.write("page", "1")

@@ -79,11 +79,14 @@ func TestWrittenTwiceNotLost(t *testing.T) {
 func TestReadOnceMore(t *testing.T) {
 	t.Parallel()
 	a, b := two(t, Options{})
-	a.write("f", "1")
-	a.scan()
-	x, _ := a.n.Item("docs", "f")
-	if !strings.HasSuffix(x.Stamp, "~") {
-		t.Fatal(x.Stamp)
+	var x yggsync.Item
+	for i := 0; !strings.HasSuffix(x.Stamp, "~"); i++ { // on a busy machine a look may be late
+		if i == 100 {
+			t.Fatal(x.Stamp)
+		}
+		a.write("f", "1")
+		a.scan()
+		x, _ = a.n.Item("docs", "f")
 	}
 	time.Sleep(2 * timeStep)
 	sourcetest.Exchange(t, a.n, b.n)

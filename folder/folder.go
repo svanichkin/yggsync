@@ -153,7 +153,8 @@ type state struct {
 	Early map[string]bool            `json:"early,omitempty"` // paths in Held of no file yet
 	Files map[string]string          `json:"files,omitempty"` // which file each path in Held is of, to know it under a new name
 	None  map[string]bool            `json:"none,omitempty"`  // paths whose record is there, and is of no attributes
-	// Private: what is closed for this device alone is in Held. v0.0.6 did not note it.
+	// Private: what is closed for this device alone is in Held. Not so when the
+	// state was lost.
 	Private bool `json:"private,omitempty"`
 	// Nth goes up with each state that has what closing had noted.
 	Nth uint64 `json:"nth,omitempty"`

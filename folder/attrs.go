@@ -38,8 +38,8 @@ type held struct {
 	Has   bool   `json:"has,omitempty"`
 	Seen  []byte `json:"seen,omitempty"`
 	Not   bool   `json:"not,omitempty"`
-	// Tried: it was written, and did not stay. One that was not is of a system, or
-	// of Options.Attrs, that did not take it then (fit).
+	// Tried: it was written, and did not stay. One that was not, Options.Attrs did
+	// not take then (fit).
 	Tried bool `json:"tried,omitempty"`
 }
 
@@ -176,7 +176,7 @@ func (f *Folder) all(key string, native map[string][]byte) map[string][]byte {
 }
 
 // fit puts on the files what was held for them, and can be put on them by now:
-// the version before, or Options.Attrs, did not take it. Once in an opening.
+// Options.Attrs did not take it before. Once in an opening.
 func (f *Folder) fit() (news bool, err error) {
 	r, err := f.open()
 	if err != nil {

@@ -132,6 +132,7 @@ type Node struct {
 	self     self
 	unsaved  bool // self is not on the disk as it is here
 	closed   bool
+	trims    sync.WaitGroup // what goes on with the folder, begun before closed
 	closing  sync.Once
 	closeErr error           // what Close gives, each time
 	ctx      context.Context // ends with Close
@@ -396,6 +397,7 @@ func (n *Node) close() error {
 	n.closed = true
 	n.mu.Unlock()
 	n.end()
+	n.trims.Wait()
 	for _, c := range cols {
 		c.uses.stop()
 	}

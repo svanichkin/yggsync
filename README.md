@@ -72,8 +72,8 @@ what must change together is to be one value. A store that is empty when it is
 shared, and was not before, is taken for lost and filled from the others. If it
 had something before and cannot list its keys now (it is locked, or away),
 `kv.Share` returns the error and shares nothing: call it again later. Tell
-`Changed` of every key you delete: a store whose keys were all told of is empty,
-not lost. An error from `s.Close` may mean that some of them could not be looked
+`Deleted` of every key you delete: a store whose keys were all told of so is
+empty, not lost. An error from `s.Close` may mean that some of them could not be looked
 at yet; the next `kv.Share` does it.
 
 **Rows here, files there.** Devices may keep one collection in different ways:

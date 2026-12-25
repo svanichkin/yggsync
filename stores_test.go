@@ -428,27 +428,28 @@ func TestMerges(t *testing.T) {
 	}
 }
 
-// TestOldStatement: one of v0.0.2 counts for the history, not as a copy.
-func TestOldStatement(t *testing.T) {
+// TestStatementChanged: what a device says it has, and has not, is signed by it.
+func TestStatementChanged(t *testing.T) {
 	a, b := newDevice(t, "A", Options{}), newDevice(t, "B", Options{})
 	together(a, b)
 	a.put("k", "one")
 	mustMeet(t, a, b)
-	c := a.collection("c")
-	s := c.idx.seen[b.Address()]
-	if s.Full == nil || len(a.Copies("c", "k")) != 1 {
+	if len(a.Copies("c", "k")) != 1 {
 		t.Fatal("b has said so")
 	}
-	s.At, s.Without = s.At+1, []string{"k"} // not what was signed
-	s.Full = bytes.Clone(s.Full)
-	if err := s.check(a.Node, "c"); err == nil {
-		t.Fatal("a statement changed is taken")
-	}
-	s = c.idx.seen[b.Address()]
-	s.Full = nil
-	c.idx.seen[b.Address()] = s
-	if behind(b, a) || len(a.Copies("c", "k")) != 0 {
-		t.Fatal("it has taken all, and may have refused something")
+	for what, change := range map[string]func(*Seen){
+		"time":    func(s *Seen) { s.At++ },
+		"without": func(s *Seen) { s.Without = []string{"k"} },
+		"more":    func(s *Seen) { s.More = true },
+	} {
+		s := a.collection("c").idx.seen[b.Address()]
+		if err := s.check(a.Node, "c"); err != nil {
+			t.Fatal(err)
+		}
+		change(&s)
+		if err := s.check(a.Node, "c"); err == nil {
+			t.Error("taken, changed: ", what)
+		}
 	}
 }
 

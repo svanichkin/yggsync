@@ -173,7 +173,7 @@ func TestToldLater(t *testing.T) {
 	}
 	t.Run("closed meanwhile", func(t *testing.T) {
 		a, b := begin(t, "k", "l")
-		a.Changed("k", "l")
+		a.Deleted("k", "l")
 		for range 2 {
 			if err := a.Close(); !errors.Is(err, no) {
 				t.Fatal(err)
@@ -202,7 +202,7 @@ func TestToldLater(t *testing.T) {
 	})
 	t.Run("killed meanwhile", func(t *testing.T) {
 		a, b := begin(t, "k")
-		a.Changed("k")
+		a.Deleted("k")
 		for end := time.Now().Add(5 * time.Second); files(a.n) == 0; time.Sleep(time.Millisecond) {
 			if time.Now().After(end) {
 				t.Fatal("not noted while it is shared")
@@ -216,7 +216,7 @@ func TestToldLater(t *testing.T) {
 	})
 	t.Run("only some told of", func(t *testing.T) {
 		a, b := begin(t, "k", "l")
-		a.Changed("k")
+		a.Deleted("k")
 		if a.Close() == nil {
 			t.Fatal("silent")
 		}
@@ -232,7 +232,7 @@ func TestToldLater(t *testing.T) {
 		sourcetest.Exchange(t, a.n, b.n)
 		must(t, a.Delete("k"))
 		a.fail(no)
-		a.Changed("k")
+		a.Deleted("k")
 		time.Sleep(50 * time.Millisecond)
 		a.fail(nil)
 		for end := time.Now().Add(5 * time.Second); len(a.n.Items("test")) != 0; time.Sleep(time.Millisecond) {
@@ -244,19 +244,19 @@ func TestToldLater(t *testing.T) {
 	})
 	t.Run("the node closed before", func(t *testing.T) {
 		a, _ := begin(t, "k")
-		a.Changed("k")
+		a.Deleted("k")
 		for end := time.Now().Add(5 * time.Second); files(a.n) == 0 && time.Now().Before(end); {
 			time.Sleep(time.Millisecond)
 		}
 		must(t, a.n.Close(), os.RemoveAll(filepath.Join(a.n.Dir(), "kv")))
-		a.Changed("l")
+		a.Deleted("l")
 		if err := a.Close(); !errors.Is(err, yggsync.ErrClosed) || files(a.n) != 0 {
 			t.Fatal(err, files(a.n))
 		}
 	})
 	t.Run("given up", func(t *testing.T) {
 		a, _ := begin(t, "k")
-		a.Changed("k")
+		a.Deleted("k")
 		if a.Close() == nil || files(a.n) != 1 {
 			t.Fatal("not noted")
 		}
@@ -268,7 +268,7 @@ func TestToldLater(t *testing.T) {
 	t.Run("the note cannot be written", func(t *testing.T) {
 		a, _ := begin(t, "k")
 		must(t, os.WriteFile(filepath.Join(a.n.Dir(), "kv"), nil, 0o600))
-		a.Changed("k")
+		a.Deleted("k")
 		if err := a.Close(); !errors.Is(err, no) {
 			t.Fatal(err)
 		}
@@ -321,7 +321,7 @@ func TestToldNotFlushed(t *testing.T) {
 	<-x.stopped
 	must(t, a.Delete("k"))
 	s.no = errors.New("no disk")
-	x.Changed("k")
+	x.Deleted("k")
 	if err := x.Close(); !errors.Is(err, s.no) {
 		t.Fatal(err)
 	}

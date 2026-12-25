@@ -142,12 +142,12 @@ func TestEpochToCome(t *testing.T) {
 	through()
 	lie := cursor{"9999999999999-X", 1}
 	st := Seen{Collection: "c", Device: b.Address(), At: 1 << 50, Has: map[string]cursor{a.Address(): lie}, Signer: keyOf("B").Public().(ed25519.PublicKey)}
-	st.Sig, st.Full = ed25519.Sign(keyOf("B"), st.message()), ed25519.Sign(keyOf("B"), st.fullMessage())
+	st.Sig = ed25519.Sign(keyOf("B"), st.message())
 	told(t, c, b, gives("e", signedBy("B", Record{Key: "z", Deleted: true, Version: Version{"B": 1}}), st))
 	if has() == lie {
 		t.Fatal("taken")
 	}
-	// Taken by the version before.
+	// Taken while this device's own clock was far ahead.
 	own := c.collection("c").idx.seen[c.Address()]
 	own.Has[a.Address()] = lie
 	c.collection("c").idx.setSeen(c.Address(), own)

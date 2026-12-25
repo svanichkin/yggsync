@@ -157,13 +157,13 @@ func TestOtherProtocol(t *testing.T) {
 	x, y := net.Pipe()
 	defer y.Close()
 	s := a.Connect(t.Context(), x, peer)
-	if _, err := s.answer(t.Context(), "hello", json.RawMessage(`{"proto":2}`)); err == nil {
-		t.Error("protocol 2 was answered")
+	if _, err := s.answer(t.Context(), "hello", json.RawMessage(`{"proto":1}`)); err == nil {
+		t.Error("protocol 1 was answered")
 	}
 	ended := make(chan error, 1)
 	go func() { ended <- s.Run(t.Context()) }()
 	readFrame(t, y)
-	if _, err := y.Write(frame(frameJSON, `{"jsonrpc":"2.0","id":1,"result":{"proto":2}}`)); err != nil {
+	if _, err := y.Write(frame(frameJSON, `{"jsonrpc":"2.0","id":1,"result":{"proto":1}}`)); err != nil {
 		t.Fatal(err)
 	}
 	var e *rpcError

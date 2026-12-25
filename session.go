@@ -16,7 +16,7 @@ import (
 )
 
 const (
-	protocol  = 1
+	protocol  = 2
 	pageSize  = 512 << 10 // of an index, about
 	pieceSize = 256 << 10 // of an item, asked for at once
 

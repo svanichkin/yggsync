@@ -317,6 +317,7 @@ func killing(t *testing.T, umask string) {
 	a := open(t, "a", t.TempDir(), t.TempDir(), Options{})
 	must(t, a.n.Add(sourcetest.Node(t, "b").Address()))
 	core, dir := t.TempDir(), t.TempDir()
+	tmp := t.TempDir() // the one killed clears nothing away
 	rnd := rand.New(rand.NewPCG(1, 1))
 	kills := 25
 	if testing.Short() {
@@ -349,7 +350,7 @@ func killing(t *testing.T, umask string) {
 		a.scan()
 		last := i == kills-1
 		cmd := exec.Command(os.Args[0], "-test.run=^TestKilled$")
-		cmd.Env = append(os.Environ(), "YGGSYNC_UMASK="+umask, "YGGSYNC_KILLED="+core+"\n"+dir+"\n"+l.Addr().String())
+		cmd.Env = append(os.Environ(), "TMPDIR="+tmp, "TMP="+tmp, "YGGSYNC_UMASK="+umask, "YGGSYNC_KILLED="+core+"\n"+dir+"\n"+l.Addr().String())
 		out := &bytes.Buffer{}
 		cmd.Stdout, cmd.Stderr = out, out
 		must(t, cmd.Start())

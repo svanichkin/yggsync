@@ -164,8 +164,7 @@ func parseIndex(data []byte, path, self string) (x *index, whole bool) {
 			x.shown = l.Shown
 		case l.Epoch != "":
 			x.epoch = l.Epoch
-			// One with none is of v0.0.2.
-			x.writer, x.looked = cmp.Or(l.Writer, self), l.Writer == ""
+			x.writer, x.looked = l.Writer, false
 			x.seq = max(x.seq, l.Seq)
 			x.forgot = 0
 		}
@@ -244,12 +243,8 @@ func (x *index) rewrite() error {
 		_ = enc.Encode(l) // strings and numbers: no error
 		n++
 	}
-	first := line{Epoch: x.epoch, Seq: x.seq}
-	if x.writer != x.self {
-		first.Writer = x.writer
-	}
-	put(first)
-	if x.looked && first.Writer != "" {
+	put(line{Epoch: x.epoch, Seq: x.seq, Writer: x.writer})
+	if x.looked {
 		put(line{Looked: true})
 	}
 	if x.shown != 0 {

@@ -1,6 +1,6 @@
 # How yggsync works
 
-Protocol version 1.
+Protocol version 2.
 
 ## Items and versions
 
@@ -89,7 +89,7 @@ After it, `changed` tells of news and the other pulls again.
 
 ## Statements
 
-`{collection, device, at, has, entry, hash, signer, sig, without, more, full}`: when the device last
+`{collection, device, at, has, entry, hash, signer, sig, without, more}`: when the device last
 took all another had, by its clock; how much of each device's index it has (an
 epoch and a number, by address); and the last entry of its journal.
 
@@ -99,8 +99,7 @@ may forget its records up to the lowest number the statements of all the
 devices give for its index.
 
 `without` has the keys the device does not keep (a rule, a name its system does
-not allow), `more` that the list is cut at 64 KiB. `full` signs them:
-`yggsync seen, without 1\n`, the bytes `sig` signs, each key, and `more` if set.
+not allow), `more` that the list is cut at 64 KiB.
 
 A device that learns from the others that its index is an old one, from a
 backup, begins a new epoch and is a new writer.
@@ -113,8 +112,9 @@ bytes, all big endian.
 - A change: `yggsync change 1\n`, by, collection, key, the number of the
   version's writers (4 bytes), each writer (sorted) and number, the content's
   id or `deleted`, modified.
-- A statement: `yggsync seen 1\n`, device, collection, at, the number of
-  devices, each address (sorted), epoch and number, entry, hash.
+- A statement: `yggsync seen 2\n`, device, collection, at, the number of
+  devices, each address (sorted), epoch and number, entry, hash, the number of
+  keys in `without`, each key, and `more` if set.
 
 A key belongs to an address when the address is made of it, as Yggdrasil makes
 it; or when it came in `hello` from that address; or, with less certainty, in
@@ -130,6 +130,6 @@ In `Config.Dir`, readable by the user alone:
 | `index/` | a file for each collection: lines of JSON, only added to, now and then written anew |
 | `journal.jsonl` | the history: `{"event": …, "sig": …}`; an event has the SHA-256 of the one before |
 | `base/` | contents to merge from, only with a merge function |
-| `kv/` | keys told of that a store could not show yet |
+| `kv/` | keys told of that a store could not show yet, and whether as deleted |
 | `lock` | held while the node is open |
 | `tmp/` | downloads not finished, dropped after 7 days |

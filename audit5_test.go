@@ -117,7 +117,7 @@ func TestLongStatements(t *testing.T) {
 	said := func(change func(*Seen)) bool {
 		s := Seen{Collection: "c", Device: b.Address(), At: uint64(time.Now().UnixNano()), Has: map[string]cursor{}, Hash: strings.Repeat("0", 64), Signer: b.public()}
 		change(&s)
-		s.Sig, s.Full = ed25519.Sign(b.key, s.message()), ed25519.Sign(b.key, s.fullMessage())
+		s.Sig = ed25519.Sign(b.key, s.message())
 		if _, err := r.call(t.Context(), "seen", seenMsg{Collection: "c", Seen: list[Seen]{s}}); err != nil {
 			t.Fatal(err)
 		}

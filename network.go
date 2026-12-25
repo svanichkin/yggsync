@@ -159,7 +159,7 @@ func (n *Node) Serve(ctx context.Context) error {
 
 	wg.Go(func() {
 		for {
-			if err := n.Trim(); err != nil && n.cfg.OnError != nil {
+			if err := n.Trim(); err != nil && !errors.Is(err, ErrClosed) && n.cfg.OnError != nil {
 				n.cfg.OnError("", "", err)
 			}
 			if !sleep(ctx, trimEvery, nil) {

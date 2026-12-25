@@ -140,8 +140,8 @@ func (f *Folder) probe(r *os.Root) {
 		}
 		h.Close()
 	}
-	// Closed by this user's umask, or by the user? Of files that were here before it
-	// was noted (state.Private) it is not known: they stay as they are elsewhere.
+	// Closed by this user's umask, or by the user? When the state was lost
+	// (state.Private) it is not known: they stay as they are elsewhere.
 	name = tmpDir + "/put-umask"
 	if w, err = r.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o666); err != nil {
 		return

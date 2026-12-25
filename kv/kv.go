@@ -6,7 +6,7 @@
 //	settings, err := kv.Share(n, "settings", store, kv.Options{})
 //	…
 //	store.Set("theme", dark)   // the app's own way
-//	settings.Changed("theme")
+//	settings.Changed("theme")  // or, of one deleted, settings.Deleted("theme")
 //
 // What came from another device is put with the store's Set and Delete.
 //
@@ -100,7 +100,7 @@ type Options struct {
 	// Anew: the store lost its values, or is another one: what it has not is
 	// taken from the other devices, not deleted there. A store with nothing in
 	// it, that had something the last time, is taken for lost without it: to
-	// delete all, do it while it is shared (Changed). One that is lost in part
+	// delete all, do it while it is shared (Deleted). One that is lost in part
 	// nobody can tell from one whose keys were deleted.
 	Anew bool
 }
@@ -116,10 +116,10 @@ type Store struct {
 	solving  chan struct{} // it has ended
 
 	mu      sync.Mutex
-	changed map[string]bool
-	left    map[string]bool // names told of, that the core could not look at yet
+	changed map[string]bool // keys told of: whether as deleted
+	left    map[string]bool // so of names, that the core could not look at yet
 	wake    chan struct{}
-	noted   []string // left as the disk has it
+	noted   map[string]bool // left as the disk has it
 	stop    context.CancelFunc
 	stopped chan struct{}
 	close   func() error // once
@@ -130,7 +130,10 @@ type Store struct {
 // something the last time has to be there: if its Keys fail, that is the error
 // (yggsync.ErrAway too), for one that lost its values cannot be told from one
 // that has them. Nothing is shared then, sent or deleted: Share it again later.
-// One with nothing in it is taken for lost, unless Changed told of all it had.
+// One with nothing in it is taken for lost, and its values come back from the other
+// devices, unless Deleted told of all it had. Whether it did may not be known, for
+// the file that says so (kv/ in yggsync.Config.Dir) is damaged: that is an error,
+// and nothing is shared. Options.Anew then has the values come back.
 func Share(n *yggsync.Node, name string, store KV, opts Options) (*Store, error) {
 	if opts.Lock == nil {
 		opts.Lock = new(sync.Mutex)
@@ -158,7 +161,7 @@ func Share(n *yggsync.Node, name string, store KV, opts Options) (*Store, error)
 	if flushes {
 		src = flushing{own, flush}
 	}
-	told, err := readTold(n, name)
+	told, damaged, err := readTold(n, name)
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +175,10 @@ func Share(n *yggsync.Node, name string, store KV, opts Options) (*Store, error)
 		if err != nil {
 			return nil, errors.Join(fmt.Errorf("kv: whether %q has what it had is not known: %w", name, err), unshare())
 		}
-		deleted := !slices.ContainsFunc(known, func(it yggsync.Item) bool { return !slices.Contains(told, it.Key) })
+		if len(keys) == 0 && damaged != nil {
+			return nil, errors.Join(fmt.Errorf("kv: whether all of %q was deleted or lost is not known: %w", name, damaged), unshare())
+		}
+		deleted := !slices.ContainsFunc(known, func(it yggsync.Item) bool { return !told[it.Key] })
 		if len(keys) == 0 && !deleted { // lost
 			o.Anew = true
 			if err := unshare(); err != nil {
@@ -184,6 +190,11 @@ func Share(n *yggsync.Node, name string, store KV, opts Options) (*Store, error)
 			unshare = n.Unsharer(name)
 		}
 	}
+	if damaged != nil { // the first look finds all without it
+		if err := os.Remove(toldFile(n, name)); err != nil {
+			return nil, errors.Join(err, unshare())
+		}
+	}
 	own.ready.Store(true)
 	ctx, stop := context.WithCancel(context.Background())
 	s := &Store{
@@ -191,7 +202,7 @@ func Share(n *yggsync.Node, name string, store KV, opts Options) (*Store, error)
 		stop: stop, stopped: make(chan struct{}), left: map[string]bool{}, noted: told,
 	}
 	if len(told) > 0 {
-		s.again(told...)
+		s.again(told)
 	}
 	s.close = sync.OnceValue(func() error {
 		s.stop()
@@ -207,14 +218,21 @@ func Share(n *yggsync.Node, name string, store KV, opts Options) (*Store, error)
 	return s, nil
 }
 
-// Changed tells that the app has set or deleted these keys. It does not wait,
-// and may be called from anywhere, the store's own Set too. Without it a
-// change is found by the next Scan. What cannot be looked at now, for the store
-// does not let it be read, is tried again, after another Share too.
-func (s *Store) Changed(keys ...string) {
+// Changed tells that the app has set these keys. It does not wait, and may be
+// called from anywhere, the store's own Set too. Without it a change is found by
+// the next Scan. What cannot be looked at now, for the store does not let it be
+// read, is tried again, after another Share too.
+func (s *Store) Changed(keys ...string) { s.told(keys, false) }
+
+// Deleted is Changed of keys the app has deleted. Told of by Changed they are
+// deleted on the other devices too; but if the store could not be read until the
+// end, and has nothing in it at the next Share, only this tells that it is not lost.
+func (s *Store) Deleted(keys ...string) { s.told(keys, true) }
+
+func (s *Store) told(keys []string, deleted bool) {
 	s.mu.Lock()
 	for _, k := range keys {
-		s.changed[k] = true
+		s.changed[k] = deleted
 	}
 	s.mu.Unlock()
 	s.soon()
@@ -228,13 +246,20 @@ func (s *Store) soon() {
 }
 
 // again has these names looked at once more.
-func (s *Store) again(names ...string) {
-	s.mu.Lock()
-	for _, n := range names {
-		s.left[n] = true
-	}
-	s.mu.Unlock()
+func (s *Store) again(names map[string]bool) {
+	s.leave(names)
 	s.soon()
+}
+
+// leave keeps these for the next look, unless something newer is told of them.
+func (s *Store) leave(names map[string]bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for n, deleted := range names {
+		if _, ok := s.left[n]; !ok {
+			s.left[n] = deleted
+		}
+	}
 }
 
 const againFirst, againLast = time.Second, 10 * time.Minute // from one try to the next
@@ -244,9 +269,15 @@ func (s *Store) look(ctx context.Context) {
 	wait := againFirst
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
+	failed := false
 	for {
 		timer.Stop()
-		if s.tell() == nil {
+		if failed && s.node.Waiting(s.name) {
+			// The core sends nothing of a store that was away before it has seen all of
+			// it. Told to Config.OnError.
+			_ = s.Scan(ctx)
+		}
+		if failed = s.tell() != nil || failed && s.node.Waiting(s.name); !failed {
 			wait = againFirst
 		} else {
 			timer.Reset(wait)
@@ -266,7 +297,7 @@ func (s *Store) look(ctx context.Context) {
 // lost one. One call at a time.
 func (s *Store) tell() error {
 	s.mu.Lock()
-	for k := range s.changed {
+	for k, deleted := range s.changed {
 		n, err := s.opts.Form.name(k)
 		if errors.Is(err, yggsync.ErrIgnored) {
 			continue
@@ -274,28 +305,24 @@ func (s *Store) tell() error {
 		if err != nil {
 			n = noName + k
 		}
-		s.left[n] = true
+		s.left[n] = deleted
 	}
 	clear(s.changed)
-	names := slices.Sorted(maps.Keys(s.left))
+	names := maps.Clone(s.left)
 	clear(s.left)
 	s.mu.Unlock()
 	if len(names) == 0 && len(s.noted) == 0 {
 		return nil
 	}
 	ctx := context.Background()
-	err := s.node.Changed(ctx, s.name, names...) // told to Config.OnError
+	err := s.node.Changed(ctx, s.name, slices.Sorted(maps.Keys(names))...) // told to Config.OnError
 	// Shared no more, or what was seen is not on the disk: all of it is left.
 	none := err != nil && s.node.Changed(ctx, s.name) != nil
-	names = slices.DeleteFunc(names, func(n string) bool { return !none && s.settled(n, err) })
+	maps.DeleteFunc(names, func(n string, _ bool) bool { return !none && s.settled(n, err) })
 	if len(names) == 0 {
 		return s.note(names)
 	}
-	s.mu.Lock()
-	for _, n := range names {
-		s.left[n] = true
-	}
-	s.mu.Unlock()
+	s.leave(names)
 	closed := errors.Is(err, yggsync.ErrClosed)
 	err = errors.Join(fmt.Errorf("kv: %d changes in %q are not taken yet", len(names), s.name), err)
 	if closed { // the node's folder may be another's by now: nothing is noted there
@@ -318,25 +345,29 @@ func (s *Store) settled(name string, err error) bool {
 	return no == nil && (err == nil || ok && known.Stamp == it.Stamp)
 }
 
-// toldFile has the names told of that the core has not looked at.
+// toldFile has the names told of that the core has not looked at: whether each was
+// told of as deleted.
 func toldFile(n *yggsync.Node, name string) string {
 	h := sha256.Sum256([]byte(name))
 	return filepath.Join(n.Dir(), "kv", hex.EncodeToString(h[:12])+"-told.json") // Node.Forget deletes it by this name
 }
 
-func readTold(n *yggsync.Node, name string) (told []string, err error) {
+func readTold(n *yggsync.Node, name string) (told map[string]bool, damaged, err error) {
 	b, err := os.ReadFile(toldFile(n, name))
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return nil, nil, nil
 	}
-	if err == nil && json.Unmarshal(b, &told) != nil {
-		told = nil // then an empty store is a lost one, as ever
+	if err != nil {
+		return nil, nil, err
 	}
-	return told, err
+	if err := json.Unmarshal(b, &told); err != nil || len(told) == 0 {
+		return nil, errors.Join(fmt.Errorf("%s is damaged", toldFile(n, name)), err), nil
+	}
+	return told, nil, nil
 }
 
-func (s *Store) note(names []string) error {
-	if slices.Equal(names, s.noted) {
+func (s *Store) note(names map[string]bool) error {
+	if maps.Equal(names, s.noted) {
 		return nil
 	}
 	file := toldFile(s.node, s.name)

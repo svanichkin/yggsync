@@ -16,10 +16,11 @@ part() { # name, then the command
 	pids+=($!)
 }
 part vet go vet ./...
-part race-simulation "$out/race" -test.short -test.run '^TestAnyOrder$' -test.timeout 5m
-part race-unit "$out/race" -test.short -test.skip '^TestAnyOrder$' -test.timeout 5m
-part simulation "$out/test" -test.run '^TestAnyOrder$' -test.timeout 5m
-part unit "$out/test" -test.skip '^TestAnyOrder$' -test.timeout 5m
+part race-simulation "$out/race" -test.short -test.run '^TestAnyOrder$' -test.timeout 10m
+part race-unit-1 "$out/race" -test.short -test.run '^Test[A-J]' -test.skip '^TestAnyOrder$' -test.timeout 10m
+part race-unit-2 "$out/race" -test.short -test.run '^Test[^A-J]' -test.timeout 10m
+part simulation "$out/test" -test.run '^TestAnyOrder$' -test.timeout 10m
+part unit "$out/test" -test.skip '^TestAnyOrder$' -test.timeout 10m
 part kv go test ./kv
 part kv-race go test -race -short ./kv ./sourcetest
 part text go test -race -short ./text

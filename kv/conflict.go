@@ -193,7 +193,7 @@ func (s *Store) resolve(c Unresolved, a Answer, as func() error) error {
 	}
 	err = s.node.Changed(context.Background(), s.name, name, c.at)
 	if err != nil {
-		s.again(name, c.at)
+		s.again(map[string]bool{name: false, c.at: true})
 	}
 	return err
 }

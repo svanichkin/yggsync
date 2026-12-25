@@ -362,13 +362,19 @@ func (n *Node) History() iter.Seq2[Event, error] {
 // comes, to this device or another, or is taken out. So it is with a collection
 // that is not shared now, as when it was the last time, until it is given up
 // (Forget). Serve trims by itself. With the list of the devices lost it does nothing
-// until all of it is given again (SetDevices).
+// until all of it is given again (SetDevices). Close waits for its end.
 func (n *Node) Trim() error {
-	n.dropParts()
-	devices := n.Devices()
 	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return ErrClosed
+	}
+	n.trims.Add(1)
+	defer n.trims.Done()
 	cols, lost := maps.Clone(n.cols), n.self.Lost
 	n.mu.Unlock()
+	n.dropParts()
+	devices := n.Devices()
 	if lost {
 		return nil
 	}

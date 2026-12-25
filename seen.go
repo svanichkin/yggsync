@@ -33,17 +33,15 @@ type Seen struct {
 	Signer []byte `json:"signer"`
 	Sig    []byte `json:"sig"`
 	// Without is what of all that it does not keep: a name its system does
-	// not allow, a rule. More: that is not the whole list. Full signs them
-	// together with the rest; a device of v0.0.2 gives none, and it is not known.
+	// not allow, a rule. More: that is not the whole list.
 	Without []string `json:"without,omitempty"`
 	More    bool     `json:"more,omitempty"`
-	Full    []byte   `json:"full,omitempty"`
 }
 
 const maxSeen = 256 // statements taken at once, and devices in one
 
 func (s *Seen) message() []byte {
-	b := []byte("yggsync seen 1\n")
+	b := []byte("yggsync seen 2\n")
 	str := func(s string) {
 		b = binary.BigEndian.AppendUint32(b, uint32(len(s)))
 		b = append(b, s...)
@@ -60,13 +58,9 @@ func (s *Seen) message() []byte {
 	}
 	num(s.Entry)
 	str(s.Hash)
-	return b
-}
-
-func (s *Seen) fullMessage() []byte {
-	b := append([]byte("yggsync seen, without 1\n"), s.message()...)
+	num(uint64(len(s.Without)))
 	for _, k := range s.Without {
-		b = append(binary.BigEndian.AppendUint32(b, uint32(len(k))), k...)
+		str(k)
 	}
 	if s.More {
 		b = append(b, "more"...)
@@ -97,9 +91,6 @@ func (s *Seen) check(n *Node, collection string) error {
 	if !s.signed(collection) || !n.signs(s.Device, s.Signer) {
 		return errors.New("a statement not signed by its device")
 	}
-	if s.Full == nil || !ed25519.Verify(s.Signer, s.fullMessage(), s.Full) {
-		s.Without, s.More, s.Full = nil, false, nil
-	}
 	return nil
 }
 
@@ -107,7 +98,7 @@ const maxEpoch = 64 // bytes, of an epoch's name and of an entry's hash
 
 // fits is whether it is no longer than a statement can be.
 func (s *Seen) fits() bool {
-	if len(s.Has) > maxSeen || len(s.Hash) > maxEpoch || len(s.Device) > maxEpoch || len(s.Sig) > maxEpoch || len(s.Full) > maxEpoch {
+	if len(s.Has) > maxSeen || len(s.Hash) > maxEpoch || len(s.Device) > maxEpoch || len(s.Sig) > maxEpoch {
 		return false
 	}
 	size := 0
@@ -127,9 +118,6 @@ func (s *Seen) fits() bool {
 func (c *collection) seenLocked() (out []Seen) {
 	size := 0
 	for _, s := range c.idx.seen {
-		if !s.fits() { // from a version that took any
-			continue
-		}
 		b, err := json.Marshal(s)
 		if err != nil {
 			continue
@@ -220,7 +208,7 @@ func (n *Node) sawLocked(c *collection, peer string, at cursor, theirs []Seen) e
 	has[peer] = at
 	now := uint64(max(n.now().UnixMilli(), 0))
 	without, more := c.without()
-	if maps.Equal(has, own.Has) && slices.Equal(without, own.Without) && more == own.More && own.Full != nil && now < own.At+sayAgain {
+	if maps.Equal(has, own.Has) && slices.Equal(without, own.Without) && more == own.More && now < own.At+sayAgain {
 		return nil
 	}
 	s := Seen{Collection: c.name, Device: n.address, At: max(own.At+1, c.idx.said+1, now), Has: has, Signer: n.public(), Without: without, More: more}
@@ -228,7 +216,7 @@ func (n *Node) sawLocked(c *collection, peer string, at cursor, theirs []Seen) e
 	if s.Entry, s.Hash, err = n.journal.end(); err != nil {
 		return err
 	}
-	s.Sig, s.Full = ed25519.Sign(n.key, s.message()), ed25519.Sign(n.key, s.fullMessage())
+	s.Sig = ed25519.Sign(n.key, s.message())
 	c.idx.setSeen(n.address, s)
 	return nil
 }
@@ -269,8 +257,8 @@ func (n *Node) Status(name string) []Status {
 }
 
 // Copies are the other devices known to have the item as it is here: they
-// have it on their disk, and said so. One that is not in it may have it too: it
-// was not met since, or is of v0.0.2, that does not say what it could not keep.
+// have it on their disk, and said so. One that is not in it may have it too, and
+// was not met since.
 func (n *Node) Copies(name, key string) []string {
 	c := n.collection(name)
 	if c == nil {
@@ -285,7 +273,7 @@ func (n *Node) Copies(name, key string) []string {
 	}
 	var out []string
 	for _, d := range devices {
-		if s := c.idx.seen[d]; s.Full != nil && !s.More && !slices.Contains(s.Without, key) && c.idx.had(d) >= e.Seq {
+		if s := c.idx.seen[d]; !s.More && !slices.Contains(s.Without, key) && c.idx.had(d) >= e.Seq {
 			out = append(out, d)
 		}
 	}
