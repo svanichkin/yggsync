@@ -123,6 +123,24 @@ type Store struct {
 	stop    context.CancelFunc
 	stopped chan struct{}
 	close   func() error // once
+
+	useMu sync.Mutex
+	over  bool           // Close was called
+	uses  sync.WaitGroup // of enter
+}
+
+// ErrClosed: the Store was closed (Close). The app's own store is not used any more.
+var ErrClosed = errors.New("kv: it is closed")
+
+// enter begins something the app asked for, that Close is to wait for.
+func (s *Store) enter() (done func(), err error) {
+	s.useMu.Lock()
+	defer s.useMu.Unlock()
+	if s.over {
+		return nil, ErrClosed
+	}
+	s.uses.Add(1)
+	return s.uses.Done, nil
 }
 
 // Share keeps store the same on all the devices that share one of that name.
@@ -155,7 +173,7 @@ func Share(n *yggsync.Node, name string, store KV, opts Options) (*Store, error)
 	opts.Form = &form
 	own := source{
 		kv: store, lock: opts.Lock, times: &times{at: map[string]timeOf{}, awaited: map[string]bool{}}, unsolved: make(chan struct{}, 1),
-		ready: new(atomic.Bool),
+		ready: new(atomic.Bool), unasked: new(atomic.Bool),
 	}
 	var src yggsync.Source = own
 	if flushes {
@@ -191,7 +209,7 @@ func Share(n *yggsync.Node, name string, store KV, opts Options) (*Store, error)
 		}
 	}
 	if damaged != nil { // the first look finds all without it
-		if err := os.Remove(toldFile(n, name)); err != nil {
+		if err := n.Within(func() error { return os.Remove(toldFile(n, name)) }); err != nil {
 			return nil, errors.Join(err, unshare())
 		}
 	}
@@ -205,7 +223,11 @@ func Share(n *yggsync.Node, name string, store KV, opts Options) (*Store, error)
 		s.again(told)
 	}
 	s.close = sync.OnceValue(func() error {
+		s.useMu.Lock()
+		s.over = true
+		s.useMu.Unlock()
 		s.stop()
+		s.uses.Wait()
 		<-s.solving
 		<-s.stopped
 		err := s.tell() // a key deleted just now is one deleted
@@ -262,7 +284,7 @@ func (s *Store) leave(names map[string]bool) {
 	}
 }
 
-const againFirst, againLast = time.Second, 10 * time.Minute // from one try to the next
+var againFirst, againLast = time.Second, 10 * time.Minute // from one try to the next
 
 func (s *Store) look(ctx context.Context) {
 	defer close(s.stopped)
@@ -323,11 +345,7 @@ func (s *Store) tell() error {
 		return s.note(names)
 	}
 	s.leave(names)
-	closed := errors.Is(err, yggsync.ErrClosed)
 	err = errors.Join(fmt.Errorf("kv: %d changes in %q are not taken yet", len(names), s.name), err)
-	if closed { // the node's folder may be another's by now: nothing is noted there
-		return err
-	}
 	return errors.Join(err, s.note(names))
 }
 
@@ -371,17 +389,22 @@ func (s *Store) note(names map[string]bool) error {
 		return nil
 	}
 	file := toldFile(s.node, s.name)
-	var err error
-	if len(names) == 0 {
-		if err = os.Remove(file); errors.Is(err, fs.ErrNotExist) {
-			err = nil
+	err := s.node.Within(func() error { // after its Close the folder may be another's
+		if len(names) == 0 {
+			if err := os.Remove(file); !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			return nil
 		}
-	} else if err = os.MkdirAll(filepath.Dir(file), 0o700); err == nil {
-		var b []byte
-		if b, err = json.Marshal(names); err == nil {
+		b, err := json.Marshal(names)
+		if err == nil {
+			err = os.MkdirAll(filepath.Dir(file), 0o700)
+		}
+		if err == nil {
 			err = disk.Write(file, b)
 		}
-	}
+		return err
+	})
 	if err == nil {
 		s.noted = names
 	}
@@ -404,6 +427,7 @@ type source struct {
 	lock     sync.Locker
 	times    *times
 	unsolved chan struct{}
+	unasked  *atomic.Bool // the Resolver could not be asked: what waits was not seen
 	ready    *atomic.Bool // Share has seen that the store has what it had
 }
 
@@ -473,6 +497,9 @@ func (s source) List(ctx context.Context) ([]yggsync.Item, error) {
 			it = yggsync.Item{Key: k}
 		}
 		out = append(out, it)
+	}
+	if s.unasked.Swap(false) {
+		s.ask()
 	}
 	return out, nil
 }
@@ -547,12 +574,17 @@ func (s source) Put(it yggsync.Item, r io.Reader, old string) (yggsync.Item, err
 		return yggsync.Item{}, err
 	}
 	if IsConflict(it.Key) || s.times.await(it.Key, false) {
-		select {
-		case s.unsolved <- struct{}{}:
-		default:
-		}
+		s.ask()
 	}
 	return now, nil
+}
+
+// ask has solve look at what waits.
+func (s source) ask() {
+	select {
+	case s.unsolved <- struct{}{}:
+	default:
+	}
 }
 
 func (s source) Remove(key, old string) error {

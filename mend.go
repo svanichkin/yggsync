@@ -11,6 +11,8 @@ import (
 	"math/rand/v2"
 	"slices"
 	"time"
+
+	"github.com/svanichkin/yggsync/internal/disk"
 )
 
 // Mend reads the items time and again until ctx ends, slowly: all of them once
@@ -177,7 +179,7 @@ func (s *Session) mendOne(ctx context.Context, c *collection, key string) (err e
 	defer c.lockKey(key)()
 	n := s.node
 	c.mu.Lock()
-	err = n.lookNowLocked(ctx, c, key) // changed by the user since: it is whole
+	err = n.lookNowLocked(ctx, c, key, nil) // changed by the user since: it is whole
 	e := c.idx.entries[key]
 	still := c.idx.lacks[key] == lackDamaged
 	c.unlock()
@@ -217,7 +219,7 @@ func (c *collection) write(it Item, f Content, old string) (string, error) {
 	if staged && ok {
 		it, err = src.PutStaged(it, st, old)
 	} else {
-		it, err = c.src.Put(it, sectionOf(f, it.Size), old)
+		it, err = c.src.Put(it, disk.Until(c.uses.ctx, sectionOf(f, it.Size)), old)
 	}
 	return it.Stamp, err
 }
@@ -240,7 +242,7 @@ func (n *Node) sound(ctx context.Context, c *collection, e *entry) error {
 	if err == nil {
 		defer f.Close()
 		var b []byte
-		if b, err = hashBlocks(until(ctx, sectionOf(f, e.Size)), e.Size); err == nil && bytes.Equal(b, e.Blocks) {
+		if b, err = hashBlocks(disk.Until(ctx, sectionOf(f, e.Size)), e.Size); err == nil && bytes.Equal(b, e.Blocks) {
 			return nil
 		}
 		// Shorter than it was, or of other bytes. One that cannot be read may be

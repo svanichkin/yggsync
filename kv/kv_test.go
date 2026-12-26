@@ -36,7 +36,7 @@ type app struct {
 }
 
 func newSource(kv KV, lock sync.Locker) source {
-	s := source{kv: kv, lock: lock, times: &times{at: map[string]timeOf{}, awaited: map[string]bool{}}, unsolved: make(chan struct{}, 1), ready: new(atomic.Bool)}
+	s := source{kv: kv, lock: lock, times: &times{at: map[string]timeOf{}, awaited: map[string]bool{}}, unsolved: make(chan struct{}, 1), ready: new(atomic.Bool), unasked: new(atomic.Bool)}
 	s.ready.Store(true)
 	return s
 }

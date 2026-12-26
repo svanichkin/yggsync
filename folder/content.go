@@ -350,7 +350,7 @@ func (f *Folder) place(r *os.Root, tmp string, it yggsync.Item, old string) (ygg
 			return yggsync.Item{}, fmt.Errorf("%s: a file whose name differs in case is there, and this disk takes them for one", it.Key)
 		}
 		// A link is never made over a file that came just now.
-		if err := r.Link(tmp, p); err == nil {
+		if err := link(r, tmp, p); err == nil {
 			err = r.Remove(tmp)
 			if err != nil {
 				return yggsync.Item{}, err
@@ -403,11 +403,14 @@ func (f *Folder) replace(r *os.Root, tmp, p, key string) error {
 	if err != nil {
 		return err
 	}
-	if r.Link(p, old) == nil {
+	if link(r, p, old) == nil {
 		return r.Rename(tmp, p)
 	}
-	// A disk with no links: it is noted what goes where, should we end
-	// between the two (unswap).
+	// A disk with no links: it is noted what goes where, should we end, or the disk
+	// be gone, between the two (finish). The note goes when both are on the disk
+	// (flush).
+	f.swapMu.Lock()
+	defer f.swapMu.Unlock()
 	swap := tmpDir + "/swap-" + rand.Text()
 	w, err := r.OpenFile(swap, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
@@ -415,25 +418,48 @@ func (f *Folder) replace(r *os.Root, tmp, p, key string) error {
 	}
 	_, err = w.WriteString(p + "\x00" + old)
 	if err := errors.Join(err, syncSoft(w), w.Close()); err != nil {
+		_ = r.Remove(swap)
 		return err
 	}
-	if err = r.Rename(p, old); err == nil {
-		if err = r.Rename(tmp, p); err != nil {
-			_ = r.Rename(old, p)
+	if err = rename(r, p, old); err == nil {
+		if err = rename(r, tmp, p); err == nil {
+			f.swaps[swap] = true
+			return nil
 		}
+		_ = rename(r, old, p)
+	}
+	if _, gone := r.Lstat(p); gone != nil {
+		f.whole.Store(false)
+		return err
 	}
 	_ = r.Remove(swap)
 	return err
 }
 
-func (f *Folder) unswap(r *os.Root, swap string) {
+// Tests have these fail.
+var link, rename = (*os.Root).Link, (*os.Root).Rename
+
+// unswap puts a file back in its place, if nothing is there. An error: it is not there,
+// and is not one deleted.
+func unswap(r *os.Root, swap string) error {
 	b, err := r.ReadFile(swap)
-	if p, old, ok := strings.Cut(string(b), "\x00"); err == nil && ok {
-		if _, err := r.Lstat(p); errors.Is(err, fs.ErrNotExist) {
-			_ = r.Rename(old, p)
+	if err != nil {
+		return err
+	}
+	if p, old, ok := strings.Cut(string(b), "\x00"); ok { // else it was cut short: nothing was done yet
+		_, err := r.Lstat(p)
+		if errors.Is(err, fs.ErrNotExist) {
+			// With no such folder, or nothing put aside, it was deleted since.
+			if err = rename(r, old, p); errors.Is(err, fs.ErrNotExist) {
+				err = nil
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("%s: it is in %s, and cannot be put back: %w", p, old, err)
 		}
 	}
 	_ = r.Remove(swap)
+	return nil
 }
 
 func (f *Folder) putDir(r *os.Root, it yggsync.Item, old string) (yggsync.Item, error) {

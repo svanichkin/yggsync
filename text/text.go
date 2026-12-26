@@ -77,6 +77,7 @@ type Text struct {
 	stop   context.CancelFunc
 	ended  chan struct{}
 	closed bool
+	uses   sync.WaitGroup // of enter
 
 	closing sync.Mutex // Close, one at a time
 	left    bool       // kv is closed
@@ -138,7 +139,8 @@ type watchedFlusher struct {
 }
 
 // Set never loses what there is: a value from a device whose store was put
-// back from a backup may lack what it wrote itself since, and we have.
+// back from a backup may lack what it wrote itself since, and we have; and one that was
+// damaged there is not one at all.
 func (w watched) Set(key string, value []byte) error {
 	name, _, ok := cutKey(key)
 	if !ok {
@@ -149,9 +151,11 @@ func (w watched) Set(key string, value []byte) error {
 		return err
 	}
 	all := value
-	if same, err := join(value, value); ok && err == nil {
-		if all, err = join(value, was); err != nil || bytes.Equal(all, same) {
-			all = value
+	if ok {
+		if both, err := join(value, was); err == nil {
+			if same, err := join(value, value); err != nil || !bytes.Equal(both, same) { // err: it was damaged there
+				all = both
+			}
 		}
 	}
 	if err := w.KV.Set(key, all); err != nil {
@@ -193,6 +197,11 @@ func (t *Text) key(name string, i int) string { return fmt.Sprint(name, "/", t.s
 // Docs are the names of the documents there are, those deleted left out; one
 // nothing was ever written in is not there.
 func (t *Text) Docs() ([]string, error) {
+	done, err := t.enter()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
 	keys, err := t.store.Keys()
 	if err != nil {
 		return nil, err
@@ -229,28 +238,62 @@ func (t *Text) Docs() ([]string, error) {
 
 var errClosed = errors.New("text: closed")
 
+// enter begins something the app asked for, that Close is to wait for.
+func (t *Text) enter() (done func(), err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.closed {
+		return nil, errClosed
+	}
+	t.uses.Add(1)
+	return t.uses.Done, nil
+}
+
 // Open gives a document, a new and empty one if there is none of that name.
-// Opened again before its Close it is the same one.
+// Opened again before its Close it is the same one; as it is being closed, that is
+// waited for.
 func (t *Text) Open(name string) (*Doc, error) {
+	done, err := t.enter()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return t.open(name, true)
+}
+
+// open is Open; asked: by the app, that has the document from now on.
+func (t *Text) open(name string, asked bool) (d *Doc, err error) {
 	if name == "" || !utf8.ValidString(name) {
 		return nil, errors.New("text: a name is to be some UTF-8")
 	}
-	d, fresh, err := t.open(name)
-	if fresh {
-		err = d.erase()
+	for {
+		var fresh bool
+		if d, fresh, err = t.find(name); err != nil {
+			return nil, err
+		}
+		d.mu.Lock()
+		closing := d.closed
+		d.asked = d.asked || asked && !closing
+		d.mu.Unlock()
+		if closing {
+			d.closing.Lock()
+			//lint:ignore SA2001 its end is waited for
+			d.closing.Unlock()
+			continue
+		}
+		if fresh {
+			err = d.erase()
+		}
+		return d, err
 	}
-	return d, err
 }
 
-func (t *Text) open(name string) (d *Doc, fresh bool, err error) {
+func (t *Text) find(name string) (d *Doc, fresh bool, err error) {
 	t.lock.Lock() // nothing comes between the reading and docs
 	defer t.lock.Unlock()
 	t.mu.Lock()
-	d, closed := t.docs[name], t.closed
+	d = t.docs[name]
 	t.mu.Unlock()
-	if closed {
-		return nil, false, errClosed
-	}
 	if d != nil {
 		return d, false, nil
 	}
@@ -336,7 +379,12 @@ func (t *Text) load(name string) (*Doc, error) {
 // Delete deletes a document on every device. Its text is erased here, and what
 // another device wrote of it, on that one's next Open or Docs. Edited on another at the same time, it is there with what was written then.
 func (t *Text) Delete(name string) error {
-	d, err := t.Open(name)
+	done, err := t.enter()
+	if err != nil {
+		return err
+	}
+	defer done()
+	d, err := t.open(name, false)
 	if err != nil {
 		return err
 	}
@@ -347,7 +395,10 @@ func (t *Text) Delete(name string) error {
 	}
 	d.do(op{kind: opGone, size: 1})
 	d.mu.Unlock()
-	return errors.Join(d.Flush(), d.erase())
+	if err := errors.Join(d.Flush(), d.erase()); err != nil {
+		return err // it is open still: what is not written is tried again
+	}
+	return d.close(false)
 }
 
 // write writes the edits to the store, a little after they were made.
@@ -396,6 +447,9 @@ func (t *Text) Close() error {
 	}
 	t.mu.Lock()
 	t.closed = true
+	t.mu.Unlock()
+	t.uses.Wait()
+	t.mu.Lock()
 	docs := slices.Collect(maps.Values(t.docs))
 	t.mu.Unlock()
 	t.stop()
@@ -424,6 +478,7 @@ type Doc struct {
 	t    *Text
 	name string
 
+	closing  sync.Mutex // Close, one at a time
 	flushing sync.Mutex
 
 	mu      sync.Mutex
@@ -434,6 +489,7 @@ type Doc struct {
 	at      int                  // the number of the value the next section goes to
 	parts   []*part              // written to by this run; the last goes on
 	closed  bool
+	asked   bool // the app has it (Open)
 }
 
 // part is what one writer does, and where it is kept.
@@ -639,8 +695,17 @@ func (t *Text) put(key string, value []byte) error {
 
 // Close writes what is not written, and lets the document go. After an error it
 // is open still.
-func (d *Doc) Close() error {
+func (d *Doc) Close() error { return d.close(true) }
+
+// close is Close; not the app's own: only of one the app has not.
+func (d *Doc) close(own bool) error {
+	d.closing.Lock()
+	defer d.closing.Unlock()
 	d.mu.Lock()
+	if d.asked && !own {
+		d.mu.Unlock()
+		return nil
+	}
 	d.closed = true
 	d.mu.Unlock()
 	if err := d.Flush(); err != nil {

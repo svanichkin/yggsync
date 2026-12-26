@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"io/fs"
 	"os"
@@ -228,6 +229,7 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error
 	defer c.lockKey(r.Key)()
 	n := s.node
 	var got Staged
+	var kept string // the side that lost, put beside already (aside.what)
 	defer func() {
 		switch {
 		case got == nil:
@@ -237,7 +239,7 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error
 			got.Close()
 		}
 	}()
-	for range 5 {
+	for range 7 {
 		c.mu.Lock()
 		var ours uint64 // our last change of it that we know
 		l := c.idx.entries[r.Key]
@@ -256,7 +258,7 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error
 				c.unlock()
 				return nil // nothing new to settle it with
 			}
-			err = n.lookNowLocked(ctx, c, r.Key)
+			err = n.lookNowLocked(ctx, c, r.Key, nil)
 			l = c.idx.entries[r.Key]
 		}
 		if r.Deleted && (l == nil || l.Deleted) && (errors.Is(err, ErrIgnored) || errors.Is(err, ErrRefused)) {
@@ -266,7 +268,7 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error
 			c.unlock()
 			return err
 		}
-		done, changed, err := n.settleLocked(c, r, got, s.peer)
+		done, changed, lost, err := n.settleLocked(c, r, got, kept, s.peer)
 		l = c.idx.entries[r.Key]
 		c.unlock()
 		if changed && n.cfg.OnChange != nil {
@@ -285,6 +287,15 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error
 			}
 			return nil
 		}
+		if lost != nil { // with no lock: it may be long
+			if err := n.putAside(ctx, c, lost, got); errors.Is(err, ErrChanged) {
+				continue
+			} else if err != nil {
+				return err
+			}
+			kept = lost.what()
+			continue
+		}
 		if src, ok := c.src.(Chooser); ok {
 			if err := src.Takes(r.item()); err != nil {
 				return err
@@ -299,9 +310,9 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error
 	return ErrChanged
 }
 
-// settleLocked puts r into the collection. Not done: r's bytes (got) are
-// needed first.
-func (n *Node) settleLocked(c *collection, r *Record, got Staged, peer string) (done, changed bool, err error) {
+// settleLocked puts r into the collection. Not done: lost is to be put beside first
+// (kept: that was), or if it is nil, r's bytes (got) are needed.
+func (n *Node) settleLocked(c *collection, r *Record, got Staged, kept, peer string) (done, changed bool, lost *aside, err error) {
 	l := c.idx.entries[r.Key]
 	if l == nil {
 		l = &entry{Record: Record{Key: r.Key, Deleted: true}} // never was: older than any
@@ -310,21 +321,21 @@ func (n *Node) settleLocked(c *collection, r *Record, got Staged, peer string) (
 	same := l.id() == r.id()
 	switch l.Version.compare(r.Version) {
 	case newer:
-		return true, false, nil
+		return true, false, nil, nil
 	case equal:
 		if same {
-			return true, false, nil
+			return true, false, nil, nil
 		}
 	case older:
 		if same {
 			e.Stamp = l.Stamp
-			return true, false, n.setLocked(c, e, nil)
+			return true, false, nil, n.setLocked(c, e, nil)
 		}
 		if !r.Deleted && got == nil {
-			return false, false, nil
+			return false, false, nil, nil
 		}
 		err = n.putLocked(c, l, e, got)
-		return true, err == nil, err
+		return true, err == nil, nil, err
 	}
 
 	// Changed apart.
@@ -336,7 +347,7 @@ func (n *Node) settleLocked(c *collection, r *Record, got Staged, peer string) (
 		e.Modified = max(l.Modified, r.Modified)
 		e.Private = l.Private || r.Private
 		e.Stamp = l.Stamp
-		return true, false, n.setLocked(c, e, nil)
+		return true, false, nil, n.setLocked(c, e, nil)
 	}
 	if n.address > peer {
 		// One of the two settles it, the other takes what comes of it. For a
@@ -347,7 +358,7 @@ func (n *Node) settleLocked(c *collection, r *Record, got Staged, peer string) (
 		// peer may have read it long ago, and have forgotten since what it was
 		// (an item deleted, trimmed, and made again).
 		c.idx.set(*l, true)
-		return true, false, nil
+		return true, false, nil, nil
 	}
 	// The content for this version is chosen here, and may be another where
 	// the sides are other ones: so it is a change of ours.
@@ -361,18 +372,23 @@ func (n *Node) settleLocked(c *collection, r *Record, got Staged, peer string) (
 		copyTo = c.copyKey(&l.Record, r, mine)
 	}
 	if got == nil && !r.Deleted && (!mine || merge || copyTo != "") {
-		return false, false, nil
-	}
-	if merge {
-		done, changed, err := n.mergeLocked(c, l, r, e, got, mine)
-		if done || err != nil {
-			return true, changed, err
-		}
+		return false, false, nil, nil
 	}
 	if copyTo != "" {
-		if err := n.copyLocked(c, l, r, got, mine, copyTo); err != nil {
-			return true, false, err
+		lost = &aside{copyTo, l.Record, true, l.Stamp}
+		if mine {
+			lost = &aside{copyTo, *r, false, ""}
 		}
+	}
+	beside := lost != nil && lost.what() == kept
+	if merge && !beside { // else it was tried
+		done, changed, err := n.mergeLocked(c, l, r, e, got, mine)
+		if done || err != nil {
+			return true, changed, nil, err
+		}
+	}
+	if lost != nil && !beside {
+		return false, false, lost, nil
 	}
 	if mine {
 		e.Record = Record{
@@ -380,10 +396,10 @@ func (n *Node) settleLocked(c *collection, r *Record, got Staged, peer string) (
 			Meta: l.Meta, Modified: l.Modified, Private: l.Private, Blocks: l.Blocks,
 		}
 		e.Stamp = l.Stamp
-		return true, false, n.setLocked(c, e, nil)
+		return true, false, nil, n.setLocked(c, e, nil)
 	}
 	err = n.putLocked(c, l, e, got)
-	return true, err == nil, err
+	return true, err == nil, nil, err
 }
 
 // putLocked writes e, whose bytes are in f, over l.
@@ -426,6 +442,9 @@ func (n *Node) mergeLocked(c *collection, l *entry, r *Record, e entry, got Stag
 		return false, false, errors.Join(err, ErrChanged)
 	}
 	if b, err := hashBlocks(bytes.NewReader(ours), l.Size); err != nil || !bytes.Equal(b, l.Blocks) {
+		if c.sameStamp(l.Key, l.Stamp) {
+			return false, false, nil // damaged: it is no side of a merge
+		}
 		return false, false, ErrChanged
 	}
 	theirs, err := readAll(got, r.Size)
@@ -470,49 +489,106 @@ func (c *collection) copyKey(l, r *Record, mine bool) string {
 	return ""
 }
 
-// copyLocked puts the side that lost at key, before it is written over.
-func (n *Node) copyLocked(c *collection, l *entry, r *Record, got Staged, mine bool, key string) error {
-	lost := &l.Record
-	if mine {
-		lost = r
-	}
-	for _, k := range []string{key, beside(key, "-"+lost.id()[:8])} {
-		if key = k; len(key) > maxKey || !utf8.ValidString(key) {
+// aside is the side of a conflict that lost, to be put at key before it is written
+// over. here: it is what this device has at its own key, not what came.
+type aside struct {
+	key  string
+	lost Record
+	here bool
+	was  string // its stamp
+}
+
+func (a *aside) what() string { return a.key + "\x00" + a.lost.id() }
+
+// putAside puts it there, if it is not. ErrChanged: it is another one by now. No lock
+// is held.
+func (n *Node) putAside(ctx context.Context, c *collection, a *aside, got Staged) error {
+	it, stamp := a.lost.item(), ""
+	for i, k := range []string{a.key, beside(a.key, "-"+a.lost.id()[:8])} {
+		if len(k) > maxKey || !utf8.ValidString(k) {
 			return ErrRefused
 		}
-		if err := n.lookNowLocked(c.uses.ctx, c, key); err != nil {
+		c.mu.Lock()
+		err := n.lookNowLocked(ctx, c, k, nil)
+		e := c.idx.entries[k]
+		c.unlock()
+		if err != nil {
 			return err
 		}
-		e := c.idx.entries[key]
-		if e == nil || e.Deleted {
+		if it.Key = k; e == nil {
 			break
 		}
-		if e.id() == lost.id() {
-			return nil // another device settled it so already
+		if e.Deleted {
+			stamp = e.Stamp
+			break
 		}
-	}
-	stamp := ""
-	if e := c.idx.entries[key]; e != nil {
-		if !e.Deleted {
-			return nil // it was, and was changed since
+		if e.id() == a.lost.id() || i > 0 {
+			return nil // another device settled it so already, or it was so and was changed since
 		}
-		stamp = e.Stamp
 	}
 	var from Content = got
-	if !mine {
-		f, err := c.src.Open(l.Key)
+	if a.here {
+		f, err := c.src.Open(a.lost.Key)
 		if err != nil {
 			return errors.Join(err, ErrChanged)
 		}
 		defer f.Close()
 		from = f
 	}
-	it := lost.item()
-	it.Key = key
-	if _, err := c.src.Put(it, sectionOf(from, lost.Size), stamp); err != nil {
+	put, err := c.src.Put(it, disk.Until(ctx, newWholly(sectionOf(from, a.lost.Size), &a.lost)), stamp)
+	damaged := errors.Is(err, ErrChanged) && a.here && c.sameStamp(a.lost.Key, a.was)
+	if damaged { // what is left of it
+		_, err = c.src.Put(it, disk.Until(ctx, sectionOf(from, a.lost.Size)), stamp)
+	}
+	if err != nil {
 		return err
 	}
-	return n.lookNowLocked(c.uses.ctx, c, key)
+	var known *hashed
+	if it.Size > memMax && put.Size == it.Size && !damaged { // it was read just now
+		known = &hashed{stamp: put.Stamp, blocks: a.lost.Blocks}
+	}
+	c.mu.Lock()
+	defer c.unlock()
+	return n.lookNowLocked(ctx, c, it.Key, known)
+}
+
+// sameStamp is whether nothing says that the item was changed since it had the stamp.
+func (c *collection) sameStamp(key, stamp string) bool {
+	it, err := c.src.Stat(key)
+	return err == nil && it.Stamp == stamp && !unsettled(stamp)
+}
+
+// wholly reads a record's bytes, and gives ErrChanged where they are other ones: no
+// lock keeps the item from being written to as it is read.
+type wholly struct {
+	r  io.Reader
+	of *Record
+	h  hash.Hash
+	i  int64 // the block it is in
+	n  int64 // read of it
+}
+
+func newWholly(r io.Reader, of *Record) *wholly { return &wholly{r: r, of: of, h: sha256.New()} }
+
+func (w *wholly) Read(b []byte) (int, error) {
+	if w.i == blockCount(w.of.Size) {
+		return 0, io.EOF
+	}
+	_, size := w.of.blockAt(w.i)
+	n, err := w.r.Read(b[:min(int64(len(b)), size-w.n)])
+	w.h.Write(b[:n])
+	if w.n += int64(n); w.n == size {
+		if !bytes.Equal(w.h.Sum(nil), w.of.block(w.i)) {
+			return 0, ErrChanged
+		}
+		w.h.Reset()
+		w.i, w.n = w.i+1, 0
+		return n, nil
+	}
+	if err == io.EOF { // shorter than it was
+		err = ErrChanged
+	}
+	return n, err
 }
 
 // from is where a block is on this device: in which item, at what place.

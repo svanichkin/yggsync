@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/svanichkin/yggsync"
+	"github.com/svanichkin/yggsync/internal/disk"
 )
 
 const oldTime = "2006-01-02 15-04-05"
@@ -82,9 +83,10 @@ func (f *Folder) Old() ([]Old, error) {
 }
 
 // Restore puts an old version back in its place, on every device. The one
-// there is put aside in its turn.
+// there is put aside in its turn. After an error, ctx's end too, nothing is changed but
+// that the others may not be told of it before the next Scan.
 func (f *Folder) Restore(ctx context.Context, o Old) error {
-	done, err := f.change(ctx)
+	ctx, done, err := f.change(ctx)
 	if err != nil {
 		return err
 	}
@@ -93,8 +95,10 @@ func (f *Folder) Restore(ctx context.Context, o Old) error {
 	if err != nil {
 		return err
 	}
-	return f.bring(ctx, filepath.ToSlash(p), o.Path, time.Now(), nil)
+	return f.orClosed(f.bring(ctx, filepath.ToSlash(p), o.Path, time.Now(), nil))
 }
+
+var cloned = clone // tests have it fail
 
 // bring puts a copy of the file at from, a path in the folder, in the place of
 // key: a change of this device's. stamp, if any, is of the one it is to replace.
@@ -118,12 +122,12 @@ func (f *Folder) bring(ctx context.Context, from, key string, at time.Time, stam
 	}
 	tmp := tmpDir + "/put-" + short(from+key)
 	_ = r.Remove(tmp)
-	if clone(r, src, tmp) != nil {
+	if cloned(r, src, tmp) != nil {
 		_ = r.Remove(tmp)
 		if err := f.room(fi.Size()); err != nil {
 			return err
 		}
-		if tmp, err = f.write(r, src, fi.Size()); err != nil {
+		if tmp, err = f.write(r, disk.Until(ctx, src), fi.Size()); err != nil {
 			return err
 		}
 	}
@@ -140,7 +144,10 @@ func (f *Folder) bring(ctx context.Context, from, key string, at time.Time, stam
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	if _, err := f.place(r, tmp, it, old); err != nil {
+	if err = ctx.Err(); err == nil {
+		_, err = f.place(r, tmp, it, old)
+	}
+	if err != nil {
 		_ = r.Remove(tmp)
 		return err
 	}
@@ -154,11 +161,12 @@ func (f *Folder) bring(ctx context.Context, from, key string, at time.Time, stam
 		}
 		f.mu.Unlock()
 	}
-	return f.changed(ctx, key)
+	return f.changed(key)
 }
 
-// changed tells the core of a change made here, with the folders made for it.
-func (f *Folder) changed(ctx context.Context, keys ...string) error {
+// changed tells the core of a change made here, with the folders made for it. The
+// change is there: only Close ends it, and then the next Share finds it.
+func (f *Folder) changed(keys ...string) error {
 	var all []string
 	f.mu.Lock()
 	for _, k := range keys {
@@ -172,5 +180,9 @@ func (f *Folder) changed(ctx context.Context, keys ...string) error {
 		all = append(all, k)
 	}
 	f.mu.Unlock()
-	return errors.Join(f.flush(), f.node.Changed(ctx, f.name, all...))
+	err := f.node.Changed(f.ctx, f.name, all...)
+	if f.ctx.Err() != nil {
+		err = nil
+	}
+	return errors.Join(f.flush(), err)
 }

@@ -114,6 +114,11 @@ type Folder struct {
 	attributes func() error // ends the sharing of the attributes; loadMu
 
 	unsolved chan struct{} // there may be something for the Resolver
+	unasked  atomic.Bool   // it could not be seen what waits
+
+	swapMu sync.Mutex      // after mu
+	whole  atomic.Bool     // no file is out of its place, put aside for another (finish)
+	swaps  map[string]bool // notes of replacements done, that may not be on the disk yet
 
 	mu        sync.Mutex // the folder's changes, and all below
 	probed    bool
@@ -214,7 +219,7 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 	}
 	f := &Folder{
 		node: n, name: name, dir: dir, opts: opts, word: opts.CopyWord, unsolved: make(chan struct{}, 1),
-		disk: map[string]string{}, exact: map[string]bool{}, said: map[string]twin{}, fresh: map[string]string{}, awaited: map[string]bool{}, taken: map[string]int64{}, copies: map[string]bool{}, sure: map[string]bool{},
+		disk: map[string]string{}, exact: map[string]bool{}, said: map[string]twin{}, fresh: map[string]string{}, awaited: map[string]bool{}, taken: map[string]int64{}, copies: map[string]bool{}, sure: map[string]bool{}, swaps: map[string]bool{},
 		touched: map[string]bool{}, attrsAt: map[string]cachedAttrs{},
 	}
 	if f.word == "" {
@@ -293,7 +298,7 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 			err = disk.Write(filepath.Join(dir, idFile), []byte(f.id))
 		}
 		if err == nil {
-			err = disk.Write(known, []byte(f.id))
+			err = n.Within(func() error { return disk.Write(known, []byte(f.id)) })
 		}
 		if err != nil {
 			return nil, errors.Join(err, files(), f.attributes())
@@ -446,16 +451,31 @@ func (f *Folder) enter() (done func(), err error) {
 	return f.uses.Done, nil
 }
 
-// change is enter for what changes the files: only while the core can take it.
-func (f *Folder) change(ctx context.Context) (done func(), err error) {
-	if done, err = f.enter(); err != nil {
-		return nil, err
+// change is enter for what changes the files: only while the core can take it. The
+// context ends with the sharing too.
+func (f *Folder) change(ctx context.Context) (in context.Context, done func(), err error) {
+	end, err := f.enter()
+	if err != nil {
+		return nil, nil, err
 	}
-	if err := f.node.Changed(ctx, f.name); err != nil { // the node was closed, not this
-		done()
-		return nil, err
+	if err = ctx.Err(); err == nil {
+		err = f.node.Changed(ctx, f.name) // the node was closed, not this
 	}
-	return done, nil
+	if err != nil {
+		end()
+		return nil, nil, err
+	}
+	in, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(f.ctx, cancel)
+	return in, func() { stop(); cancel(); end() }, nil
+}
+
+// orClosed is err, or ErrClosed if it came of the end of the sharing.
+func (f *Folder) orClosed(err error) error {
+	if errors.Is(err, context.Canceled) && f.ctx.Err() != nil {
+		return ErrClosed
+	}
+	return err
 }
 
 // open is the folder, if it is there: each thing done with it begins so, and
@@ -466,17 +486,55 @@ func (f *Folder) open() (*os.Root, error) {
 		if errors.Is(err, fs.ErrPermission) {
 			return nil, err
 		}
+		f.unplugged()
 		return nil, fmt.Errorf("%w: %w", yggsync.ErrAway, err)
 	}
-	if err := f.here(r); err != nil {
-		r.Close()
-		return nil, err
+	if err = f.here(r); errors.Is(err, yggsync.ErrAway) {
+		f.unplugged()
 	}
-	if err := f.loadLate(r); err != nil {
+	if err == nil {
+		err = f.loadLate(r)
+	}
+	if err == nil {
+		err = f.finish(r)
+	}
+	if err != nil {
 		r.Close()
 		return nil, err
 	}
 	return r, nil
+}
+
+// unplugged is of a folder that is not there: what its disk has of the last changes is
+// not known.
+func (f *Folder) unplugged() {
+	f.swapMu.Lock()
+	defer f.swapMu.Unlock()
+	clear(f.swaps)
+	f.whole.Store(false)
+}
+
+// finish puts back the files that are out of their places, for the program ended, or
+// the disk was gone, as they were replaced: else they were ones deleted, for all.
+func (f *Folder) finish(r *os.Root) error {
+	if f.whole.Load() {
+		return nil
+	}
+	f.swapMu.Lock()
+	defer f.swapMu.Unlock()
+	es, err := entries(r, tmpDir)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) && !notFolder(err) {
+		return err
+	}
+	for _, e := range es {
+		if p := tmpDir + "/" + e.Name(); strings.HasPrefix(e.Name(), "swap-") && !f.swaps[p] {
+			if err := unswap(r, p); err != nil {
+				return err
+			}
+		}
+	}
+	f.whole.Store(true)
+	return nil
 }
 
 // here is nil if r is the folder still.
@@ -525,6 +583,7 @@ func (f *Folder) Scan(ctx context.Context) error {
 }
 
 func (f *Folder) scan(ctx context.Context) error {
+	f.whole.Store(false) // its disk may have been gone, and nobody saw it
 	err := separate(f.dir, f.node.Dir())
 	var t *tree
 	if err == nil {
@@ -577,6 +636,9 @@ func (f *Folder) scan(ctx context.Context) error {
 	if due {
 		f.clean()
 	}
+	if f.unasked.Swap(false) {
+		f.ask()
+	}
 	return errors.Join(append(problems, err)...)
 }
 
@@ -621,7 +683,7 @@ func Forget(n *yggsync.Node, name string) error {
 	if err := errors.Join(n.Forget(name), n.Forget(name+"#attrs")); err != nil {
 		return err
 	}
-	if err := os.Remove(filepath.Join(n.Dir(), "folder", short(name))); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	if err := n.Within(func() error { return os.Remove(filepath.Join(n.Dir(), "folder", short(name))) }); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	return nil
@@ -679,6 +741,12 @@ func (f *Folder) flush() error {
 	}
 	f.dirty = false
 	clear(f.touched)
+	f.swapMu.Lock()
+	defer f.swapMu.Unlock()
+	for s := range f.swaps {
+		_ = r.Remove(s)
+	}
+	clear(f.swaps)
 	return nil
 }
 
@@ -698,10 +766,7 @@ func (f *Folder) clean() {
 	defer r.Close()
 	for _, e := range list(r, tmpDir) {
 		p := tmpDir + "/" + e.Name()
-		if strings.HasPrefix(e.Name(), "swap-") {
-			if first {
-				f.unswap(r, p)
-			}
+		if strings.HasPrefix(e.Name(), "swap-") { // finish
 			continue
 		}
 		fi, err := r.Lstat(p)

@@ -113,6 +113,9 @@ fails, call it again: it is nil when everything is on the disk.
 | `KeepBoth` | it is put beside, with the date in its name |
 | `Ask` | it waits on every device until one of them answers: `Conflicts`, `Resolve` |
 
+Copies of one second get a number: `(conflict … 2)`. When some conflicts cannot
+be read, `Conflicts` of `kv` gives the others together with the error.
+
 `Resolver` is a function of yours that answers instead of the user.
 
 ## Use
@@ -179,8 +182,9 @@ were signed. `ErrInUse`: the program runs twice. `ErrLoop`: an item is changed
 back and forth by itself, by a source or another program; its change waits,
 longer each time, and a new one made here goes at once. `ErrClosed`: the node
 was closed. `folder.ErrClosed`: the folder was; nothing in it is changed after
-its `Close`. `ErrNoLock`, told to `OnError`: there are no locks here, so a second
-start is not stopped.
+its `Close`. `kv.ErrClosed`: the store was; yours is not used after its `Close`.
+`ErrNoLock`, told to `OnError`: there are no locks here, so a second start is not
+stopped.
 
 **Connections of your own.** `Connect` runs the exchange over any connection
 whose other end you have made sure of; `Session` has `Run`, `Pull`, `Sync` and

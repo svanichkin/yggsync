@@ -54,7 +54,8 @@ type journal struct {
 	mu     sync.Mutex
 	path   string
 	key    ed25519.PrivateKey
-	f      *os.File
+	f      *os.File // nil after an error of trim's: openLocked
+	closed bool
 	n      uint64
 	last   string     // the hash of the last entry
 	hashes [][32]byte // of the entries there are, up to the last
@@ -212,8 +213,8 @@ func readEvents(r io.Reader, key ed25519.PublicKey, each bool) iter.Seq2[readEve
 func (j *journal) add(e Event) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if j.f == nil {
-		return errors.New("yggsync: the journal is closed")
+	if err := j.openLocked(); err != nil {
+		return err
 	}
 	e.N, e.Prev = j.n+1, j.last
 	b, err := json.Marshal(e)
@@ -238,6 +239,20 @@ func (j *journal) add(e Event) error {
 	return nil
 }
 
+// openLocked opens the file again, if it could not be after a trim.
+func (j *journal) openLocked() (err error) {
+	switch {
+	case j.closed:
+		return errors.New("yggsync: the journal is closed")
+	case j.f == nil:
+		var f *os.File
+		if f, err = os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+			j.f = f
+		}
+	}
+	return err
+}
+
 func (j *journal) seq(collection string) uint64 {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -253,8 +268,11 @@ func (j *journal) collections() []string {
 func (j *journal) flush() error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
-	if !j.dirty || j.f == nil {
+	if !j.dirty || j.closed {
 		return nil
+	}
+	if err := j.openLocked(); err != nil {
+		return err
 	}
 	if err := disk.Sync(j.f); err != nil {
 		return err
@@ -267,6 +285,7 @@ func (j *journal) close() error {
 	err := j.flush()
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	j.closed = true
 	if j.f != nil {
 		err = errors.Join(err, j.f.Close())
 		j.f = nil
@@ -326,22 +345,20 @@ func (j *journal) trim(done func(*Event) bool) error {
 		cut += int64(e.size)
 		entries++
 	}
-	if cut == 0 || j.f == nil {
+	if cut == 0 || j.closed {
 		return nil
 	}
-	j.f.Close()
-	j.f = nil
+	if j.f != nil {
+		j.f.Close()
+		j.f = nil
+	}
 	if _, err = in.Seek(cut, io.SeekStart); err == nil {
 		err = disk.WriteFrom(j.path, in, func() { in.Close() })
 	}
 	if err == nil {
 		j.hashes = slices.Clone(j.hashes[entries:])
 	}
-	f, err2 := os.OpenFile(j.path, os.O_WRONLY|os.O_APPEND, 0o600)
-	if err2 == nil {
-		j.f = f
-	}
-	return errors.Join(err, err2)
+	return errors.Join(err, j.openLocked())
 }
 
 // History is the journal, the oldest first. An error, the last thing given,

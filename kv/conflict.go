@@ -1,6 +1,7 @@
 package kv
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -36,8 +37,14 @@ const Prefix = ".yggsync/conflicts/"
 // IsConflict reports whether key is of a value that waits to be resolved.
 func IsConflict(key string) bool { return strings.HasPrefix(key, Prefix) }
 
-func beside(key string, at int64) string {
-	return key + " (conflict " + time.UnixMilli(at).UTC().Format("2006-01-02 15-04-05") + ")"
+func beside(key string, at int64) string { return besideNth(key, at, 1) }
+
+func besideNth(key string, at int64, n int) string {
+	nth := ""
+	if n > 1 {
+		nth = fmt.Sprint(" ", n)
+	}
+	return key + " (conflict " + time.UnixMilli(at).UTC().Format("2006-01-02 15-04-05") + nth + ")"
 }
 
 // answers reports whether they are of Resolvers. Of one and the same time are
@@ -85,13 +92,24 @@ type Unresolved struct {
 }
 
 // Conflicts are the values that wait, the oldest first; the same ones on
-// every device. Resolve decides on one.
+// every device. Resolve decides on one. An error may be of some alone, that could not be
+// read: the others are given with it.
 func (s *Store) Conflicts() ([]Unresolved, error) {
+	done, err := s.enter()
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+	return s.conflicts()
+}
+
+func (s *Store) conflicts() ([]Unresolved, error) {
 	keys, err := s.src.kv.Keys()
 	if err != nil {
 		return nil, err
 	}
 	var out []Unresolved
+	var errs []error
 	for _, k := range keys {
 		times, name, ok := strings.Cut(strings.TrimPrefix(k, Prefix), "/")
 		a, b, ok2 := strings.Cut(times, "-")
@@ -101,23 +119,24 @@ func (s *Store) Conflicts() ([]Unresolved, error) {
 			continue
 		}
 		v, ok, err := s.src.kv.Get(k)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
+		if err == nil && !ok {
 			continue
 		}
-		key, err := s.opts.Form.key(name)
+		key := ""
+		if err == nil {
+			key, err = s.opts.Form.key(name)
+		}
 		if err == nil {
 			v, err = s.opts.Form.decode(key, v)
 		}
 		if err != nil {
-			return nil, err
+			errs = append(errs, fmt.Errorf("%q: %w", k, err))
+			continue
 		}
 		out = append(out, Unresolved{key, v, time.UnixMilli(earlier), k, name, later + 1})
 	}
 	slices.SortFunc(out, func(a, b Unresolved) int { return strings.Compare(a.at, b.at) })
-	return out, nil
+	return out, errors.Join(errs...)
 }
 
 // Answer is what to do with a value that waits.
@@ -138,6 +157,11 @@ func Value(v []byte) Answer { return Answer{3, v} }
 // Resolve ends a conflict on every device. Of one resolved already, here or on
 // another device, it is fs.ErrNotExist.
 func (s *Store) Resolve(c Unresolved, a Answer) error {
+	done, err := s.enter()
+	if err != nil {
+		return err
+	}
+	defer done()
 	if err := s.node.Changed(context.Background(), s.name); err != nil { // closed: the store is not used any more
 		return err
 	}
@@ -150,20 +174,29 @@ func (s *Store) resolve(c Unresolved, a Answer, as func() error) error {
 	case 1:
 		value = c.Earlier
 	case 2:
-		key, value = beside(c.Key, c.At.UnixMilli()), c.Earlier
-		var err error
-		if name, err = s.opts.Form.name(key); err != nil {
-			return err // there can be no such key
-		}
+		value = c.Earlier
 	}
 	var data []byte
-	if a.kind != 0 {
-		var err error
-		if data, err = s.opts.Form.encode(key, value); err != nil {
-			return err
+	nameNth := func(nth int) (err error) { // two of one second are not to have one name
+		key = besideNth(c.Key, c.At.UnixMilli(), nth)
+		if name, err = s.opts.Form.name(key); err == nil { // else there can be no such key
+			data, err = s.opts.Form.encode(key, value)
 		}
+		return err
 	}
-	err := func() error {
+	var err error
+	switch a.kind {
+	case 0:
+	case 2:
+		err = nameNth(1)
+	default:
+		data, err = s.opts.Form.encode(key, value)
+	}
+	if err != nil {
+		return err
+	}
+	set := false
+	err = func() error {
 		s.opts.Lock.Lock()
 		defer s.opts.Lock.Unlock()
 		if _, ok, err := s.src.kv.Get(c.at); err != nil || !ok {
@@ -179,44 +212,78 @@ func (s *Store) resolve(c Unresolved, a Answer, as func() error) error {
 			if as != nil {
 				at = c.both
 			}
+			for nth := 2; a.kind == 2; nth++ {
+				was, ok, err := s.src.kv.Get(name)
+				if err != nil {
+					return err
+				}
+				if !ok || bytes.Equal(was, data) {
+					break
+				}
+				if err := nameNth(nth); err != nil {
+					return err
+				}
+			}
 			if len(data) > MaxValue {
 				return yggsync.ErrRefused
 			}
+			set = true // or it may be, for all the error
 			if err := s.src.setAt(name, data, at); err != nil {
 				return err
 			}
 		}
 		return s.src.kv.Delete(c.at)
 	}()
-	if err != nil {
+	if err != nil && !set {
 		return err
 	}
-	err = s.node.Changed(context.Background(), s.name, name, c.at)
-	if err != nil {
-		s.again(map[string]bool{name: false, c.at: true})
+	if err2 := s.node.Changed(context.Background(), s.name, name, c.at); err2 != nil {
+		s.again(map[string]bool{name: false, c.at: err == nil})
+		err = errors.Join(err, err2)
 	}
 	return err
 }
 
-// solve has the Resolver answer what waits.
+// noAnswer is an error of the Resolver's: it is not asked again for it.
+type noAnswer struct{ error }
+
+func (e noAnswer) Unwrap() error { return e.error }
+
+// solve has the Resolver answer what waits. What the store did not let be done is tried
+// again.
 func (s *Store) solve(ctx context.Context) {
 	defer close(s.solving)
 	if s.opts.Resolver == nil {
 		return
 	}
+	wait := againFirst
 	for {
-		all, _ := s.Conflicts() // an error of the store's: the next time
+		all, err := s.conflicts()
+		if err != nil {
+			s.src.unasked.Store(true) // a Scan that sees it all tells
+		}
+		again := err != nil
 		for _, c := range all {
 			for range 10 { // a key changed all the time is left for later
-				if err := s.answer(ctx, c); ctx.Err() != nil || !errors.Is(err, yggsync.ErrChanged) {
+				if err = s.answer(ctx, c); ctx.Err() != nil || !errors.Is(err, yggsync.ErrChanged) {
 					break
 				}
 			}
+			_, no := errors.AsType[noAnswer](err)
+			again = again || err != nil && !no && !errors.Is(err, fs.ErrNotExist) // deleted since: the user is to say
+		}
+		var due <-chan time.Time
+		if !again {
+			wait = againFirst
+		} else {
+			due = time.After(wait)
+			wait = min(2*wait, againLast)
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-s.unsolved:
+		case <-due:
 		}
 	}
 }
@@ -224,7 +291,7 @@ func (s *Store) solve(ctx context.Context) {
 func (s *Store) answer(ctx context.Context, c Unresolved) error {
 	it, data, err := s.src.get(c.name)
 	if err != nil {
-		return err // deleted since: the user is to say
+		return err
 	}
 	s.src.times.await(c.name, true)
 	if known, ok := s.node.Item(s.name, c.name); !ok || known.Modified < c.both-1 {
@@ -243,9 +310,13 @@ func (s *Store) answer(ctx context.Context, c Unresolved) error {
 	}
 	v, err := s.opts.Resolver(ctx, c.Key, now, c.Earlier)
 	if err != nil {
-		return err
+		return noAnswer{err}
 	}
-	return s.resolve(c, Value(v), func() error { return s.src.asWas(c.name, it.Stamp) })
+	err = s.resolve(c, Value(v), func() error { return s.src.asWas(c.name, it.Stamp) })
+	if errors.Is(err, yggsync.ErrRefused) { // no value for this key
+		err = noAnswer{err}
+	}
+	return err
 }
 
 // times are of values set by this package, not the app: a store may keep none.

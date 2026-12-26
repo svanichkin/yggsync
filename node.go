@@ -419,6 +419,20 @@ func (n *Node) close() error {
 	return err
 }
 
+// Within runs f, for a package that keeps files of its own in Config.Dir: Close waits
+// for its end. After Close f is not run (ErrClosed).
+func (n *Node) Within(f func() error) error {
+	n.mu.Lock()
+	if n.closed {
+		n.mu.Unlock()
+		return ErrClosed
+	}
+	n.trims.Add(1)
+	n.mu.Unlock()
+	defer n.trims.Done()
+	return f()
+}
+
 // Share adds a collection: the devices that share one of that name keep it
 // the same. Scan it to have what is there already seen.
 func (n *Node) Share(name string, src Source, opts Options) error {
@@ -738,8 +752,56 @@ func (n *Node) look(ctx context.Context, c *collection, keys []string, told bool
 
 // lookLocked brings the index up to what the source has of key. An item
 // being written just now stays as it was: its writer's end is a change too.
-// errWaits: what was changed is not to be told of yet (ErrLoop).
+// errWaits: what was changed is not to be told of yet (ErrLoop). c.mu is let go of
+// as a long item is read: what was known before of any entry may be so no more.
 func (n *Node) lookLocked(ctx context.Context, c *collection, key string, told bool) error {
+	return n.lookWithLocked(ctx, c, key, told, nil)
+}
+
+// lookWithLocked is lookLocked; was, if any, is what is known already of the bytes.
+func (n *Node) lookWithLocked(ctx context.Context, c *collection, key string, told bool, was *hashed) error {
+	for reads := 0; ; reads++ {
+		err := n.lookOnceLocked(ctx, c, key, told, was)
+		if err != errLong {
+			return err
+		}
+		if reads == 3 { // another one each time
+			return nil
+		}
+		c.unlock()
+		was = c.hash(ctx, key)
+		c.mu.Lock()
+	}
+}
+
+// hashed are the hashes of an item's bytes, as it was with that stamp.
+type hashed struct {
+	stamp  string
+	blocks []byte
+	err    error
+}
+
+// errLong: the item is to be read (hash) with c.mu let go of.
+var errLong = errors.New("yggsync: a long item")
+
+// hash reads an item, nil if there is none to be read. No lock is held.
+func (c *collection) hash(ctx context.Context, key string) *hashed {
+	it, err := c.src.Stat(key)
+	if err != nil {
+		return nil
+	}
+	h := &hashed{stamp: it.Stamp}
+	f, err := c.src.Open(key)
+	if err != nil {
+		h.err = err
+		return h
+	}
+	defer f.Close()
+	h.blocks, h.err = hashBlocks(disk.Until(ctx, sectionOf(f, it.Size)), it.Size)
+	return h
+}
+
+func (n *Node) lookOnceLocked(ctx context.Context, c *collection, key string, told bool, was *hashed) error {
 	if c.closed {
 		return errClosed
 	}
@@ -798,11 +860,19 @@ func (n *Node) lookLocked(ctx context.Context, c *collection, key string, told b
 	if err := checkItem(it); err != nil {
 		return err
 	}
+	known := was != nil && was.stamp == it.Stamp
+	if it.Size > memMax && !known {
+		return errLong
+	}
 	var blocks []byte
 	f, err := c.src.Open(key)
 	if err == nil {
 		defer f.Close()
-		blocks, err = hashBlocks(until(ctx, sectionOf(f, it.Size)), it.Size)
+		if known {
+			blocks, err = was.blocks, was.err
+		} else {
+			blocks, err = hashBlocks(disk.Until(ctx, sectionOf(f, it.Size)), it.Size)
+		}
 	}
 	if ctx.Err() != nil {
 		return c.uses.orClosed(ctx.Err())
@@ -894,12 +964,12 @@ func (n *Node) setLocked(c *collection, e entry, from Content) error {
 
 var errWaits = errors.New("yggsync: the change waits")
 
-// lookNowLocked is lookLocked, and nothing waits.
-func (n *Node) lookNowLocked(ctx context.Context, c *collection, key string) error {
-	err := n.lookLocked(ctx, c, key, false)
+// lookNowLocked is lookWithLocked, and nothing waits.
+func (n *Node) lookNowLocked(ctx context.Context, c *collection, key string, was *hashed) error {
+	err := n.lookWithLocked(ctx, c, key, false, was)
 	if errors.Is(err, errWaits) {
 		c.goLocked(key)
-		err = n.lookLocked(ctx, c, key, false)
+		err = n.lookWithLocked(ctx, c, key, false, was)
 	}
 	return err
 }

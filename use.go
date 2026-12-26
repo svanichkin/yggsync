@@ -3,7 +3,6 @@ package yggsync
 import (
 	"context"
 	"errors"
-	"io"
 	"sync"
 )
 
@@ -57,21 +56,6 @@ func (u *uses) stop() {
 	if u.n == 0 {
 		close(u.idle)
 	}
-}
-
-// until is r, to be read until ctx ends: it may be long.
-func until(ctx context.Context, r io.Reader) io.Reader { return untilEnd{r, ctx} }
-
-type untilEnd struct {
-	io.Reader
-	ctx context.Context
-}
-
-func (r untilEnd) Read(b []byte) (int, error) {
-	if err := r.ctx.Err(); err != nil {
-		return 0, err
-	}
-	return r.Reader.Read(b)
 }
 
 func (u *uses) ended() bool { return u.ctx.Err() != nil }

@@ -3,6 +3,7 @@ package disk
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,21 @@ import (
 	"path/filepath"
 	"runtime"
 )
+
+// Until is r, to be read until ctx ends: it may be long.
+func Until(ctx context.Context, r io.Reader) io.Reader { return until{r, ctx} }
+
+type until struct {
+	io.Reader
+	ctx context.Context
+}
+
+func (r until) Read(b []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.Reader.Read(b)
+}
 
 // ErrLocked: another program, or another part of this one, has the file.
 var ErrLocked = errors.New("in use")
