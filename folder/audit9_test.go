@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/svanichkin/yggsync"
+	"github.com/svanichkin/yggsync/internal/solve"
 	"github.com/svanichkin/yggsync/sourcetest"
 )
 
@@ -212,9 +213,9 @@ func TestAnswerAndEnd(t *testing.T) {
 // What waited on a disk that was not there at the start is given to the Resolver when
 // it is.
 func TestResolverWhenBack(t *testing.T) {
-	first := againFirst
-	t.Cleanup(func() { againFirst = first })
-	againFirst = time.Hour // not by itself
+	first := solve.First
+	t.Cleanup(func() { solve.First = first })
+	solve.First = time.Hour // not by itself
 	a, b := two(t, Options{Conflict: Ask})
 	apart(t, a, b, "f.bin")
 	if len(waiting(t, a)) != 1 {
@@ -224,7 +225,7 @@ func TestResolverWhenBack(t *testing.T) {
 	must(t, a.n.Close())
 	a.away(true)
 	a = open(t, "a", a.core, a.dir, Options{Resolver: func(_ context.Context, _, earlier string) (string, error) { return earlier, nil }})
-	until(t, a.unasked.Load)
+	until(t, a.unsolved.Unseen)
 	a.away(false)
 	a.scan()
 	until(t, func() bool {
@@ -235,9 +236,9 @@ func TestResolverWhenBack(t *testing.T) {
 
 // An error of the Resolver's own is the end of it: it is not asked again and again.
 func TestResolverNotAskedAgain(t *testing.T) {
-	first := againFirst
-	t.Cleanup(func() { againFirst = first })
-	againFirst = time.Millisecond
+	first := solve.First
+	t.Cleanup(func() { solve.First = first })
+	solve.First = time.Millisecond
 	a, b := two(t, Options{Conflict: Ask})
 	apart(t, a, b, "f.bin")
 	must(t, a.Close())

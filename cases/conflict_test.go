@@ -31,11 +31,12 @@ func (d *device) waiting() map[string][]string {
 	return out
 }
 
-func (d *device) waits() (n int) {
-	for _, all := range d.waiting() {
-		n += len(all)
+// waits is how many; one answered in this very moment has no file any more to be read.
+func (d *device) waits() int {
+	if d.kind == base {
+		return len(get(d.s.Conflicts()))
 	}
-	return n
+	return len(get(d.f.Conflicts()))
 }
 
 type answer int

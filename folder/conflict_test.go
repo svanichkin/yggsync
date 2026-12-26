@@ -116,7 +116,15 @@ func TestResolver(t *testing.T) {
 		know(t, a, b)
 		apart(t, a, b, "x.bin")
 		until(t, func() bool { return calls.Load() > 0 })
-		apart(t, a, b, "y.bin") // the one that failed is tried again with it
+		apart(t, a, b, "y.bin")
+		if !both { // the one it had no answer to is asked of when the folder is shared anew
+			until(t, func() bool { return a.read("y.bin") == "earlierlater" && len(waiting(t, a)) == 1 })
+			if n := calls.Load(); n != 2 {
+				t.Fatal("asked ", n)
+			}
+		}
+		must(t, a.Close())
+		a = a.again(Options{Resolver: join})
 		until(t, func() bool {
 			meet(t, a, b)
 			return len(waiting(t, a))+len(waiting(t, b)) == 0
@@ -204,19 +212,26 @@ func TestMergeText(t *testing.T) {
 func TestResolverWaits(t *testing.T) {
 	t.Parallel()
 	calls := 0
-	a := open(t, "a", t.TempDir(), t.TempDir(), Options{Resolver: func(context.Context, string, string) (string, error) {
+	a := open(t, "a", t.TempDir(), t.TempDir(), Options{Conflict: Ask})
+	a.opts.Resolver = func(context.Context, string, string) (string, error) { // asked here alone
 		calls++
 		return "", errors.New("no")
-	}})
+	}
 	a.write("f", "f")
 	a.scan()
+	a.write(conflicts+"/1-2-x/f", "e")
+	a.scan()
 	it, _ := a.n.Item("docs", "f")
-	c := Unresolved{Path: "f", later: it.Modified + 1}
+	c := Unresolved{Path: "f", key: conflicts + "/1-2-x/f", later: it.Modified + 1}
 	if err := a.answer(ctx, c); err != nil || calls != 0 || !a.isAwaited("f") {
 		t.Fatal(err, calls)
 	}
 	c.later--
-	if err := a.answer(ctx, c); err == nil || calls != 1 {
+	err := a.answer(ctx, c)
+	for errors.Is(err, yggsync.ErrChanged) { // as solve.Run does: the file is a new one
+		err = a.answer(ctx, c)
+	}
+	if err == nil || calls != 1 {
 		t.Fatal(err, calls)
 	}
 }

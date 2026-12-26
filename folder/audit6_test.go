@@ -337,13 +337,3 @@ func TestBothOfOneMoment(t *testing.T) {
 		t.Fatal(got)
 	}
 }
-
-// But of two that wait, those are the answers of two Resolvers.
-func TestAnswersOfOneMoment(t *testing.T) {
-	a := open(t, "a", t.TempDir(), t.TempDir(), Options{Conflict: Ask})
-	for more, waits := range map[int64]bool{0: false, 1: false, 2: true} {
-		if got := a.copyKey(yggsync.Item{Key: "k", Modified: 5}, yggsync.Item{Key: "k", Modified: 5 + more}); (got != "") != waits {
-			t.Error(more, got)
-		}
-	}
-}

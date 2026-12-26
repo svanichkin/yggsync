@@ -138,7 +138,8 @@ func (s *unlisted) Keys() ([]string, error) {
 	return s.app.Keys()
 }
 
-// It is tried again until the whole of the store was seen, not what was told of alone.
+// It is tried again until the whole of the store was seen: before that nothing of it is
+// believed, for it may have lost all.
 func TestBackInPart(t *testing.T) {
 	n := sourcetest.Node(t, "a")
 	u := &unlisted{app: newApp()}
@@ -159,13 +160,13 @@ func TestBackInPart(t *testing.T) {
 	soon("not away", func() bool { return n.Waiting("test") })
 	u.app.fail(nil)
 	must(t, u.Set("k", []byte("1")))
-	soon("not seen", func() bool { return len(n.Items("test")) == 1 })
-	time.Sleep(20 * time.Millisecond) // what was told of is done with
-	if !n.Waiting("test") {
-		t.Fatal("not away")
+	s.Changed("k")
+	time.Sleep(50 * time.Millisecond)
+	if !n.Waiting("test") || len(n.Items("test")) != 0 {
+		t.Fatal("believed: ", n.Items("test"))
 	}
 	u.bad.Store(false)
-	soon("away still", func() bool { return !n.Waiting("test") })
+	soon("away still", func() bool { return !n.Waiting("test") && len(n.Items("test")) == 1 })
 }
 
 // What is told of while the core looks is the last word.

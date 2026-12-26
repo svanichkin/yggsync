@@ -71,7 +71,10 @@ The package keeps no values of its own. Values are up to 1 MiB each and come one
 what must change together is to be one value. A store that is empty when it is
 shared, and was not before, is taken for lost and filled from the others. If it
 had something before and cannot list its keys now (it is locked, or away),
-`kv.Share` returns the error and shares nothing: call it again later. Tell
+`kv.Share` returns the error and shares nothing: call it again later. The same
+holds for a store that was away (`yggsync.ErrAway`) while shared: when it is
+back, call `There` before writing to it. If only your own code saw it away, call
+`s.Away()` first. Tell
 `Deleted` of every key you delete: a store whose keys were all told of so is
 empty, not lost. An error from `s.Close` may mean that some of them could not be looked
 at yet; the next `kv.Share` does it.
@@ -118,6 +121,9 @@ be read, `Conflicts` of `kv` gives the others together with the error.
 
 `Resolver` is a function of yours that answers instead of the user.
 
+`Resolve` gives `yggsync.ErrChanged` if what is in place is not what it was when
+`Conflicts` was called: call `Conflicts` again.
+
 ## Use
 
 ```go
@@ -154,6 +160,8 @@ the same error.
 | `Unshare` | end the sharing for now: the source is not used any more, the history waits for the other devices |
 | `Forget` | give up a collection for good, after `Unshare`; for a folder, `folder.Forget` |
 | `Scan`, `Changed` | look for changes here: in all of it, or in the items a watcher named |
+| `Flush` | put what is known of a collection on the disk |
+| `Settled`, `Answered` | for a package that answers conflicts: wait until one is settled; tell that an item is the answer to it |
 | `Sync` | one exchange, both ways, with every device in reach; the others must `Serve` |
 | `Serve` | keep in touch until the context ends |
 | `Items` | what a collection holds |
@@ -255,7 +263,8 @@ Two things to mind:
 `sourcetest.Run` checks a source of yours. A source may also be a `Flusher`
 (waits for the disk once for many items), a `Stager` (puts large items
 together in place) or a `Chooser` (says by size what it cannot take, before it
-is fetched), and may answer `ErrAway` and `ErrIgnored`.
+is fetched), and may answer `ErrAway` and `ErrIgnored`. `List` may answer
+`ErrLost`: what was there is lost, not deleted, and comes back from the others.
 
 A small source in memory is in [`yggtest/ygg_test.go`](yggtest/ygg_test.go).
 

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"unicode/utf8"
 )
 
@@ -39,18 +40,19 @@ func blockCount(size int64) int64 {
 
 // Record is what the devices tell each other of an item: all but its bytes.
 type Record struct {
-	Key      string  `json:"key"`
-	Version  Version `json:"version"`
-	Deleted  bool    `json:"deleted,omitempty"`
-	Size     int64   `json:"size,omitempty"`
-	Meta     string  `json:"meta,omitempty"`
-	Modified int64   `json:"modified"`          // Unix milliseconds
-	Blocks   []byte  `json:"blocks,omitempty"`  // the blocks' SHA-256, one after another
-	Private  bool    `json:"private,omitempty"` // Item.Private: a hint, not signed
-	Seq      uint64  `json:"seq"`               // where it is in its device's index
-	By       string  `json:"by"`                // Signed.By
-	Signer   []byte  `json:"signer"`            // Signed.Signer
-	Sig      []byte  `json:"sig"`               // Signed.Sig
+	Key      string    `json:"key"`
+	Version  Version   `json:"version"`
+	Deleted  bool      `json:"deleted,omitempty"`
+	Size     int64     `json:"size,omitempty"`
+	Meta     string    `json:"meta,omitempty"`
+	Modified int64     `json:"modified"`          // Unix milliseconds
+	Blocks   []byte    `json:"blocks,omitempty"`  // the blocks' SHA-256, one after another
+	Private  bool      `json:"private,omitempty"` // Item.Private: a hint, not signed
+	Of       [2]string `json:"of,omitzero"`       // Signed.Of
+	Seq      uint64    `json:"seq"`               // where it is in its device's index
+	By       string    `json:"by"`                // Signed.By
+	Signer   []byte    `json:"signer"`            // Signed.Signer
+	Sig      []byte    `json:"sig"`               // Signed.Sig
 }
 
 // id names the content ("" for a deleted one): records with one id are of
@@ -65,6 +67,17 @@ func (r *Record) id() string {
 	io.WriteString(h, r.Meta)
 	h.Write(r.Blocks)
 	return hex.EncodeToString(h.Sum(nil))
+}
+
+// covers reports whether r is the answer to a conflict (Of) that o was a side of.
+func (r *Record) covers(o *Record) bool {
+	return r.Of[0] != "" && !o.Deleted && slices.Contains(r.Of[:], o.id())
+}
+
+// answered reports whether nobody is to be asked of the two: one is the answer to a
+// conflict the other was in, or both are answers to the same one.
+func answered(a, b *Record) bool {
+	return a.covers(b) || b.covers(a) || a.Of[0] != "" && a.Of == b.Of
 }
 
 func (r *Record) block(i int64) []byte { return r.Blocks[i*hashSize : (i+1)*hashSize] }
@@ -110,6 +123,9 @@ func (r *Record) form() error {
 		int64(len(r.Blocks)) != blockCount(r.Size)*hashSize {
 		return errors.New("its blocks are not of its size")
 	}
+	if one, two := len(r.Of[0]), len(r.Of[1]); (one != 0 || two != 0) && (r.Deleted || one != 2*hashSize || two != 2*hashSize) {
+		return errors.New("the answer to no conflict")
+	}
 	return nil
 }
 
@@ -123,7 +139,8 @@ func checkItem(it Item) error {
 }
 
 // rank orders the sides of a conflict, the same on every device: the higher
-// one wins. What was changed wins over what was deleted, then what is known to
+// one wins. What was changed wins over what was deleted, the answer to a conflict over a
+// side of it, then what is known to
 // have been changed over what was only found, then the later one.
 func rank(a, b *Record) int {
 	if a.Deleted != b.Deleted {
@@ -131,6 +148,12 @@ func rank(a, b *Record) int {
 			return -1
 		}
 		return 1
+	}
+	if c := a.covers(b); c != b.covers(a) {
+		if c {
+			return 1
+		}
+		return -1
 	}
 	if f := a.Version.justFound(); f != b.Version.justFound() {
 		if f {

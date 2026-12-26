@@ -2,6 +2,7 @@ package folder
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -51,6 +52,8 @@ func (f *Folder) oldPlace(r *os.Root, key, why string) (string, error) {
 		if _, err := r.Lstat(p); errors.Is(err, fs.ErrNotExist) {
 			f.touch(p)
 			return p, nil
+		} else if err != nil {
+			return "", err
 		}
 	}
 }
@@ -103,37 +106,50 @@ var cloned = clone // tests have it fail
 // bring puts a copy of the file at from, a path in the folder, in the place of
 // key: a change of this device's. stamp, if any, is of the one it is to replace.
 func (f *Folder) bring(ctx context.Context, from, key string, at time.Time, stamp *string) error {
+	if _, err := f.copyTo(ctx, from, key, at, stamp); err != nil {
+		return err
+	}
+	return f.changed(key)
+}
+
+// copyTo is bring, and the core is to be told yet.
+func (f *Folder) copyTo(ctx context.Context, from, key string, at time.Time, stamp *string) (it yggsync.Item, err error) {
 	r, err := f.open()
 	if err != nil {
-		return err
+		return it, err
 	}
 	defer r.Close()
 	src, err := r.Open(from)
 	if err != nil {
-		return err
+		return it, err
 	}
 	defer src.Close()
 	fi, err := src.Stat()
 	if err != nil {
-		return err
+		return it, err
 	}
 	if err := r.MkdirAll(tmpDir, 0o700); err != nil {
-		return err
+		return it, err
 	}
-	tmp := tmpDir + "/put-" + short(from+key)
-	_ = r.Remove(tmp)
+	tmp := tmpDir + "/put-" + rand.Text()
 	if cloned(r, src, tmp) != nil {
 		_ = r.Remove(tmp)
 		if err := f.room(fi.Size()); err != nil {
-			return err
+			return it, err
 		}
 		if tmp, err = f.write(r, disk.Until(ctx, src), fi.Size()); err != nil {
-			return err
+			return it, err
 		}
 	}
 	unlock(r, tmp)
-	it := yggsync.Item{Key: key, Size: fi.Size(), Modified: at.UnixMilli(), Private: fi.Mode()&0o077 == 0 && !f.noExec}
-	if fi.Mode()&0o111 != 0 && !f.noExec {
+	it = yggsync.Item{Key: key, Size: fi.Size(), Modified: at.UnixMilli(), Private: fi.Mode()&0o077 == 0 && !f.noExec}
+	switch {
+	case f.noExec:
+		it.Meta = yggsync.SameMeta + metaExec
+		if known, ok := f.node.Item(f.name, from); ok && hidden(from) { // the core knows it
+			it.Meta = known.Meta
+		}
+	case fi.Mode()&0o111 != 0:
 		it.Meta = metaExec
 	}
 	old := ""
@@ -142,14 +158,17 @@ func (f *Folder) bring(ctx context.Context, from, key string, at time.Time, stam
 	} else if now, err := (content{f}).Stat(key); err == nil {
 		old = now.Stamp
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		return err
+		return it, err
 	}
 	if err = ctx.Err(); err == nil {
-		_, err = f.place(r, tmp, it, old)
+		var got yggsync.Item
+		if got, err = f.place(r, tmp, it, old); err == nil {
+			it.Stamp = got.Stamp
+		}
 	}
 	if err != nil {
 		_ = r.Remove(tmp)
-		return err
+		return it, err
 	}
 	if it.Private { // it was so before: for all
 		f.mu.Lock()
@@ -161,7 +180,7 @@ func (f *Folder) bring(ctx context.Context, from, key string, at time.Time, stam
 		}
 		f.mu.Unlock()
 	}
-	return f.changed(key)
+	return it, nil
 }
 
 // changed tells the core of a change made here, with the folders made for it. The

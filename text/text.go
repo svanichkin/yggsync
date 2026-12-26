@@ -65,7 +65,8 @@ type Options struct {
 // Text is the documents shared.
 type Text struct {
 	opts  Options
-	store kv.KV
+	store kv.KV // as kv has it
+	own   kv.KV // the same, for the documents (noting)
 	kv    *kv.Store
 	self  string     // this device, in the keys
 	lock  sync.Mutex // held while the store is changed
@@ -96,6 +97,7 @@ func Share(n *yggsync.Node, name string, store kv.KV, opts Options) (*Text, erro
 		opts: opts, store: store, self: hex.EncodeToString(h[:5]), docs: map[string]*Doc{},
 		wake: make(chan struct{}, 1), stop: stop, ended: make(chan struct{}),
 	}
+	t.own = noting{store, t}
 	o := kv.Options{Lock: &t.lock, Merge: func(_ string, _, a, b []byte) ([]byte, error) {
 		out, err := join(a, b)
 		if err != nil {
@@ -127,6 +129,31 @@ func (t *Text) watched() kv.KV {
 }
 
 type flusher interface{ Flush() error }
+
+// noting is the store, for what does not go through kv: kv is to know that it was away.
+type noting struct {
+	kv.KV
+	t *Text
+}
+
+func (s noting) note(err error) error {
+	if errors.Is(err, yggsync.ErrAway) {
+		s.t.kv.Away()
+	}
+	return err
+}
+
+func (s noting) Get(key string) ([]byte, bool, error) {
+	v, ok, err := s.KV.Get(key)
+	return v, ok, s.note(err)
+}
+
+func (s noting) Set(key string, value []byte) error { return s.note(s.KV.Set(key, value)) }
+
+func (s noting) Keys() ([]string, error) {
+	keys, err := s.KV.Keys()
+	return keys, s.note(err)
+}
 
 type watched struct {
 	kv.KV
@@ -202,7 +229,7 @@ func (t *Text) Docs() ([]string, error) {
 		return nil, err
 	}
 	defer done()
-	keys, err := t.store.Keys()
+	keys, err := t.own.Keys()
 	if err != nil {
 		return nil, err
 	}
@@ -212,7 +239,7 @@ func (t *Text) Docs() ([]string, error) {
 		if !ok {
 			continue
 		}
-		b, ok, err := t.store.Get(k)
+		b, ok, err := t.own.Get(k)
 		if err != nil {
 			return nil, err
 		}
@@ -272,13 +299,11 @@ func (t *Text) open(name string, asked bool) (d *Doc, err error) {
 			return nil, err
 		}
 		d.mu.Lock()
-		closing := d.closed
-		d.asked = d.asked || asked && !closing
+		closing := d.ending
+		d.asked = d.asked || asked && closing == nil
 		d.mu.Unlock()
-		if closing {
-			d.closing.Lock()
-			//lint:ignore SA2001 its end is waited for
-			d.closing.Unlock()
+		if closing != nil {
+			<-closing
 			continue
 		}
 		if fresh {
@@ -309,7 +334,7 @@ func (t *Text) find(name string) (d *Doc, fresh bool, err error) {
 // erase takes what was deleted by now out of the values this device wrote, if
 // it is much of them. (Each device does so with its own.)
 func (d *Doc) erase() error {
-	keys, err := d.t.store.Keys()
+	keys, err := d.t.own.Keys()
 	if err != nil {
 		return err
 	}
@@ -317,7 +342,7 @@ func (d *Doc) erase() error {
 		if !strings.HasPrefix(k, d.name+"/"+d.t.self+"-") {
 			continue
 		}
-		b, ok, err := d.t.store.Get(k)
+		b, ok, err := d.t.own.Get(k)
 		if err != nil {
 			return err
 		}
@@ -341,7 +366,7 @@ func (d *Doc) erase() error {
 }
 
 func (t *Text) load(name string) (*Doc, error) {
-	keys, err := t.store.Keys()
+	keys, err := t.own.Keys()
 	if err != nil {
 		return nil, err
 	}
@@ -352,7 +377,7 @@ func (t *Text) load(name string) (*Doc, error) {
 		if !ok || of != name {
 			continue
 		}
-		b, ok, err := t.store.Get(k)
+		b, ok, err := t.own.Get(k)
 		if err != nil {
 			return nil, err
 		}
@@ -488,8 +513,8 @@ type Doc struct {
 	damaged []string             // keys that cannot be read
 	at      int                  // the number of the value the next section goes to
 	parts   []*part              // written to by this run; the last goes on
-	closed  bool
-	asked   bool // the app has it (Open)
+	ending  chan struct{}        // it is being closed, or was: closed when that is done; nil: it is open
+	asked   bool                 // the app has it (Open)
 }
 
 // part is what one writer does, and where it is kept.
@@ -527,7 +552,7 @@ func (d *Doc) Edit(pos, del int, ins string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	switch {
-	case d.closed:
+	case d.ending != nil:
 		return errClosed
 	case pos < 0 || del < 0 || pos > d.seq.size || del > d.seq.size-pos:
 		return fmt.Errorf("text: %d characters at %d, of %d", del, pos, d.seq.size)
@@ -544,7 +569,7 @@ func (d *Doc) Set(text string) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	switch {
-	case d.closed:
+	case d.ending != nil:
 		return errClosed
 	case !utf8.ValidString(text):
 		return errors.New("text: not UTF-8")
@@ -675,9 +700,13 @@ func (d *Doc) Flush() error {
 
 // put adds sections to what the store has at key.
 func (t *Text) put(key string, value []byte) error {
+	// Written to one that has lost all, it would seem to be all there is.
+	if err := t.kv.There(context.Background()); err != nil {
+		return err
+	}
 	t.lock.Lock()
 	defer t.lock.Unlock()
-	was, ok, err := t.store.Get(key)
+	was, ok, err := t.own.Get(key)
 	if err != nil {
 		return err
 	}
@@ -686,7 +715,7 @@ func (t *Text) put(key string, value []byte) error {
 			return err
 		}
 	}
-	if err := t.store.Set(key, value); err != nil {
+	if err := t.own.Set(key, value); err != nil {
 		return err
 	}
 	t.kv.Changed(key)
@@ -706,11 +735,13 @@ func (d *Doc) close(own bool) error {
 		d.mu.Unlock()
 		return nil
 	}
-	d.closed = true
+	done := make(chan struct{})
+	defer close(done)
+	d.ending = done
 	d.mu.Unlock()
 	if err := d.Flush(); err != nil {
 		d.mu.Lock()
-		d.closed = false
+		d.ending = nil
 		d.mu.Unlock()
 		return err
 	}

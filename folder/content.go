@@ -76,6 +76,9 @@ func (f *Folder) item(key string, fi fs.FileInfo) yggsync.Item {
 	switch {
 	case f.noExec:
 		it.Meta = yggsync.SameMeta + metaExec
+		if m, ok := f.metas[key]; ok && m.real == realStamp(fi) {
+			it.Meta = m.said
+		}
 	case fi.Mode()&0o111 != 0:
 		it.Meta = metaExec
 	}
@@ -164,6 +167,7 @@ func (c content) List(ctx context.Context) ([]yggsync.Item, error) {
 		}
 	}
 	maps.DeleteFunc(c.f.fresh, func(k, _ string) bool { return t.info[k] == nil })
+	maps.DeleteFunc(c.f.metas, func(k string, _ twin) bool { return t.info[k] == nil })
 	var out []yggsync.Item
 	for _, k := range slices.Backward(t.keys) { // what is in a folder before it
 		if t.info[k].IsDir() && c.f.passing(r, k) {
@@ -384,6 +388,9 @@ func (f *Folder) place(r *os.Root, tmp string, it yggsync.Item, old string) (ygg
 	if it.Size > readAgain && fi.ModTime().Nanosecond() != 0 {
 		s := realStamp(fi)
 		f.said[it.Key] = twin{s, s}
+	}
+	if delete(f.metas, it.Key); f.noExec && !strings.HasPrefix(it.Meta, yggsync.SameMeta) {
+		f.metas[it.Key] = twin{realStamp(fi), it.Meta}
 	}
 	got := f.item(it.Key, fi)
 	if f.noExec {
@@ -611,6 +618,7 @@ func (f *Folder) retire(r *os.Root, key string) error {
 	delete(f.exact, key)
 	delete(f.disk, key)
 	delete(f.said, key)
+	delete(f.metas, key)
 	return nil
 }
 

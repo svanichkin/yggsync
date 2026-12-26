@@ -386,8 +386,8 @@ func (n *Node) Trim() error {
 		n.mu.Unlock()
 		return ErrClosed
 	}
-	n.trims.Add(1)
-	defer n.trims.Done()
+	n.inDir.Add(1)
+	defer n.inDir.Done()
 	cols, lost := maps.Clone(n.cols), n.self.Lost
 	n.mu.Unlock()
 	n.dropParts()

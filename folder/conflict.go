@@ -2,6 +2,7 @@ package folder
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"errors"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/svanichkin/yggsync"
 	"github.com/svanichkin/yggsync/internal/disk"
+	"github.com/svanichkin/yggsync/internal/solve"
 )
 
 // Conflict is what becomes of the earlier of two versions of a file changed on
@@ -74,13 +76,7 @@ func (f *Folder) copyKey(earlier, later yggsync.Item) string {
 	}
 	switch rule {
 	case Ask:
-		if later.Modified == earlier.Modified || later.Modified == earlier.Modified+1 {
-			// Of one and the same time are two answers of Resolvers to one conflict; a
-			// millisecond after the version in place is the answer given to it, when it
-			// came here before that version was settled.
-			return ""
-		}
-		return fmt.Sprint(conflicts, "/", earlier.Modified, "-", later.Modified, "/", earlier.Key)
+		return fmt.Sprintf("%s/%d-%d-%.8s/%s", conflicts, earlier.Modified, later.Modified, earlier.ID, earlier.Key)
 	case KeepBoth:
 		return f.beside(earlier.Key, earlier.Modified)
 	}
@@ -94,7 +90,9 @@ type Unresolved struct {
 	At      time.Time // when that was changed
 
 	key   string
-	later int64
+	when  int64  // At
+	later int64  // when the later one was changed
+	now   string // the stamp of the one in place, "" for none
 }
 
 // Conflicts are the versions that wait, the oldest first; the same ones on
@@ -112,19 +110,30 @@ func (f *Folder) Conflicts() ([]Unresolved, error) {
 		}
 		times, key, ok := strings.Cut(strings.TrimPrefix(p, conflicts+"/"), "/")
 		a, b, ok2 := strings.Cut(times, "-")
+		b, _, ok3 := strings.Cut(b, "-") // then what it is
 		earlier, err1 := strconv.ParseInt(a, 10, 64)
 		later, err2 := strconv.ParseInt(b, 10, 64)
-		if ok && ok2 && err1 == nil && err2 == nil {
-			out = append(out, Unresolved{key, filepath.Join(f.dir, filepath.FromSlash(p)), time.UnixMilli(earlier), p, later})
+		if ok && ok2 && ok3 && err1 == nil && err2 == nil {
+			out = append(out, Unresolved{key, filepath.Join(f.dir, filepath.FromSlash(p)), time.UnixMilli(earlier), p, earlier, later, ""})
 		}
 		return nil
 	})
 	if errors.Is(err, fs.ErrNotExist) {
 		err = nil
 	}
-	slices.SortFunc(out, func(a, b Unresolved) int { return strings.Compare(a.key, b.key) })
+	slices.SortFunc(out, func(a, b Unresolved) int {
+		return cmp.Or(cmp.Compare(a.when, b.when), strings.Compare(a.key, b.key))
+	})
+	for i := range out {
+		// One that cannot be looked at is no better known to Resolve.
+		if it, err := (content{f}).Stat(out[i].Path); err == nil {
+			out[i].now = settledStamp(it.Stamp)
+		}
+	}
 	return out, err
 }
+
+func settledStamp(s string) string { return strings.TrimSuffix(s, yggsync.Unsettled) }
 
 // Answer is what to do with a version that waits.
 type Answer int
@@ -136,7 +145,8 @@ const (
 )
 
 // Resolve ends a conflict on every device. Of one resolved already, here or on
-// another device, it is fs.ErrNotExist. With ctx ended before a version is in its
+// another device, it is fs.ErrNotExist. Earlier is yggsync.ErrChanged if the file in place
+// is not as it was when Conflicts was called: call that again. With ctx ended before a version is in its
 // place nothing is changed.
 func (f *Folder) Resolve(ctx context.Context, c Unresolved, a Answer) error {
 	ctx, done, err := f.change(ctx)
@@ -144,17 +154,41 @@ func (f *Folder) Resolve(ctx context.Context, c Unresolved, a Answer) error {
 		return err
 	}
 	defer done()
-	return f.orClosed(f.resolve(ctx, c, a, time.Now(), nil))
+	if err = f.node.Settled(ctx, f.name, c.Path); err == nil {
+		err = f.resolve(ctx, c, a, time.Now(), nil)
+	}
+	return f.orClosed(err)
 }
 
-func (f *Folder) resolve(ctx context.Context, c Unresolved, a Answer, at time.Time, stamp *string) error {
+// answered is what a Resolver's answer was made of: the file in place, by its stamp, and
+// the contents of the two.
+type answered struct {
+	stamp string
+	of    [2]string
+}
+
+func (f *Folder) resolve(ctx context.Context, c Unresolved, a Answer, at time.Time, as *answered) error {
 	if _, err := (content{f}).Stat(c.key); err != nil {
 		return err
 	}
 	var err error
 	switch a {
 	case Earlier:
-		err = f.bring(ctx, c.key, c.Path, at, stamp)
+		if as == nil {
+			now, no := (content{f}).Stat(c.Path)
+			if no != nil && !errors.Is(no, fs.ErrNotExist) {
+				return no
+			}
+			if settledStamp(now.Stamp) != c.now {
+				return yggsync.ErrChanged
+			}
+			err = f.bring(ctx, c.key, c.Path, at, &now.Stamp)
+			break
+		}
+		var it yggsync.Item
+		if it, err = f.copyTo(ctx, c.key, c.Path, at, &as.stamp); err == nil {
+			err = f.told(it, as.of)
+		}
 	case Both:
 		var key string
 		if key, err = f.besides(ctx, c); err == nil && key != "" {
@@ -229,19 +263,8 @@ func (f *Folder) came(it yggsync.Item) {
 	if f.opts.Resolver == nil {
 		return
 	}
-	f.mu.Lock()
-	f.taken[it.Key] = it.Modified
-	f.mu.Unlock()
 	if hidden(it.Key) || f.isAwaited(it.Key) {
-		f.ask()
-	}
-}
-
-// ask has solve look at what waits.
-func (f *Folder) ask() {
-	select {
-	case f.unsolved <- struct{}{}:
-	default:
+		f.unsolved.Ask()
 	}
 }
 
@@ -253,63 +276,23 @@ func (f *Folder) isAwaited(key string) bool {
 	return was
 }
 
-// noAnswer is an error of the Resolver's: it is not asked again for it.
-type noAnswer struct{ error }
-
-func (e noAnswer) Unwrap() error { return e.error }
-
-var againFirst, againLast = time.Second, 10 * time.Minute // from one try to the next
-
-// solve has the Resolver answer what waits. What the folder did not let be done is tried
-// again.
-func (f *Folder) solve(ctx context.Context) {
-	wait := againFirst
-	for {
-		all, err := f.Conflicts()
-		if err != nil {
-			f.unasked.Store(true) // a Scan that finds it there tells
-		}
-		again := err != nil
-		for _, c := range all {
-			for range 10 { // a file changed all the time is left for later
-				if err = f.answer(ctx, c); ctx.Err() != nil || !errors.Is(err, yggsync.ErrChanged) {
-					break
-				}
-			}
-			_, no := errors.AsType[noAnswer](err)
-			again = again || err != nil && !no && !errors.Is(err, fs.ErrNotExist) // deleted since: the user is to say
-		}
-		var due <-chan time.Time
-		if !again {
-			wait = againFirst
-		} else {
-			due = time.After(wait)
-			wait = min(2*wait, againLast)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-f.unsolved:
-		case <-due:
-		}
-	}
-}
-
 func (f *Folder) answer(ctx context.Context, c Unresolved) error {
+	if err := f.node.Settled(ctx, f.name, c.Path); err != nil {
+		return err
+	}
 	f.mu.Lock()
 	f.awaited[c.Path] = true
 	f.mu.Unlock()
 	known, ok := f.node.Item(f.name, c.Path)
+	waits, there := f.node.Item(f.name, c.key)
+	if ok && there && slices.Contains(known.Of[:], waits.ID) { // it has an answer: another device's, may be
+		f.isAwaited(c.Path)
+		return f.dismiss(c)
+	}
 	if !ok || known.Modified < c.later {
 		return nil // the later version is on its way: Put tells
 	}
 	f.isAwaited(c.Path)
-	f.mu.Lock()
-	answered := known.Modified == c.later+1 && f.taken[c.Path] == known.Modified
-	f.mu.Unlock()
-	if answered { // by another device's Resolver
-		return f.dismiss(c)
-	}
 	now := filepath.Join(f.dir, filepath.FromSlash(c.Path))
 	it, err := (content{f}).Stat(c.Path)
 	if err != nil {
@@ -319,36 +302,95 @@ func (f *Folder) answer(ctx context.Context, c Unresolved) error {
 		_ = f.node.Changed(ctx, f.name, c.Path)
 		return yggsync.ErrChanged
 	}
-	result, err := f.opts.Resolver(ctx, now, c.Earlier)
+	if !there {
+		return yggsync.ErrChanged // the core is to look at it yet
+	}
+	if settledStamp(it.Stamp) != it.Stamp {
+		// Its stamp is to be another one, and the answer would be to one changed since.
+		if err := f.steady(ctx, c.Path); err != nil {
+			return err
+		}
+		return yggsync.ErrChanged // look at it anew
+	}
+	as := &answered{it.Stamp, [2]string{known.ID, waits.ID}}
+	return f.unsolved.Once(c.key, as.of, func() error {
+		result, err := f.opts.Resolver(ctx, now, c.Earlier)
+		if err != nil {
+			return solve.NoAnswer{Err: err}
+		}
+		at := time.UnixMilli(c.later + 1) // over the two, by the clocks they were changed by
+		switch {                          // by the files: one has many paths
+		case sameAs(result, now):
+			return f.resolve(ctx, c, Later, at, nil)
+		case sameAs(result, c.Earlier):
+			return f.resolve(ctx, c, Earlier, at, as)
+		}
+		if err := f.take(ctx, result, c, at, it, as.of); err != nil {
+			return err
+		}
+		return f.dismiss(c)
+	})
+}
+
+// steady waits until a file changed just now cannot change any more with no trace (recent),
+// and has it read once more.
+func (f *Folder) steady(ctx context.Context, key string) error {
+	r, err := f.open()
 	if err != nil {
-		return noAnswer{err}
-	}
-	at := time.UnixMilli(c.later + 1) // the same of every answer to this conflict
-	switch filepath.Clean(result) {
-	case now:
-		return f.resolve(ctx, c, Later, at, nil)
-	case c.Earlier:
-		return f.resolve(ctx, c, Earlier, at, &it.Stamp)
-	}
-	if err := f.take(ctx, result, c, at, it); err != nil {
 		return err
 	}
-	return f.dismiss(c)
+	defer r.Close()
+	for {
+		f.mu.Lock()
+		fi, err := f.lstat(r, key)
+		wait := err == nil && recent(fi)
+		if err == nil && !wait {
+			f.settle(key, fi)
+		}
+		f.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		if !wait {
+			return f.node.Changed(ctx, f.name, key)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(timeStep):
+		}
+	}
+}
+
+// sameAs is whether both paths are of one file.
+func sameAs(a, b string) bool {
+	x, err1 := os.Stat(a)
+	y, err2 := os.Stat(b)
+	return err1 == nil && err2 == nil && os.SameFile(x, y)
+}
+
+// told tells the core of the answer to a conflict, just put in its place.
+func (f *Folder) told(it yggsync.Item, of [2]string) error {
+	err := f.node.Answered(f.ctx, f.name, it, of)
+	if f.ctx.Err() != nil { // as in changed
+		err = nil
+	}
+	return errors.Join(err, f.changed(it.Key))
 }
 
 // take makes the file result, from anywhere, the one at c.Path.
-func (f *Folder) take(ctx context.Context, result string, c Unresolved, at time.Time, was yggsync.Item) error {
+func (f *Folder) take(ctx context.Context, result string, c Unresolved, at time.Time, was yggsync.Item, of [2]string) error {
 	src, err := os.Open(result)
 	if err != nil {
-		return noAnswer{err}
+		return solve.NoAnswer{Err: err}
 	}
 	defer src.Close()
 	fi, err := src.Stat()
 	if err != nil {
-		return noAnswer{err}
+		return solve.NoAnswer{Err: err}
 	}
 	if !fi.Mode().IsRegular() {
-		return noAnswer{fmt.Errorf("folder: the Resolver's %s is not a file", result)}
+		return solve.NoAnswer{Err: fmt.Errorf("folder: the Resolver's %s is not a file", result)}
 	}
 	r, err := f.open()
 	if err != nil {
@@ -363,11 +405,11 @@ func (f *Folder) take(ctx context.Context, result string, c Unresolved, at time.
 		return err
 	}
 	it := yggsync.Item{Key: c.Path, Size: fi.Size(), Modified: at.UnixMilli(), Meta: was.Meta}
-	if _, err := f.place(r, tmp, it, was.Stamp); err != nil {
+	if it, err = f.place(r, tmp, it, was.Stamp); err != nil {
 		_ = r.Remove(tmp)
 		return err
 	}
 	src.Close()
 	_ = os.Remove(result)
-	return f.changed(c.Path)
+	return f.told(it, of)
 }

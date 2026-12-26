@@ -20,9 +20,11 @@ type Signed struct {
 	Deleted    bool    `json:"deleted,omitempty"`
 	ID         string  `json:"id,omitempty"` // the content's: of its size, meta and hashes
 	Modified   int64   `json:"modified"`
-	By         string  `json:"by"`     // the device's address
-	Signer     []byte  `json:"signer"` // its public key
-	Sig        []byte  `json:"sig"`
+	// Of are the IDs of the two contents this one is the answer to, if it is one.
+	Of     [2]string `json:"of,omitzero"`
+	By     string    `json:"by"`     // the device's address
+	Signer []byte    `json:"signer"` // its public key
+	Sig    []byte    `json:"sig"`
 }
 
 func (s *Signed) message() []byte {
@@ -44,7 +46,12 @@ func (s *Signed) message() []byte {
 	} else {
 		str(s.ID)
 	}
-	return binary.BigEndian.AppendUint64(b, uint64(s.Modified))
+	b = binary.BigEndian.AppendUint64(b, uint64(s.Modified))
+	if s.Of[0] != "" {
+		str(s.Of[0])
+		str(s.Of[1])
+	}
+	return b
 }
 
 // check is that the device it names made it.
@@ -63,6 +70,6 @@ func (s *Signed) signed() bool {
 func (r *Record) change(collection string) *Signed {
 	return &Signed{
 		Collection: collection, Key: r.Key, Version: r.Version, Deleted: r.Deleted, ID: r.id(),
-		Modified: r.Modified, By: r.By, Signer: r.Signer, Sig: r.Sig,
+		Modified: r.Modified, Of: r.Of, By: r.By, Signer: r.Signer, Sig: r.Sig,
 	}
 }

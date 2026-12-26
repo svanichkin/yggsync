@@ -21,7 +21,7 @@ func TestResolveAfterClose(t *testing.T) {
 	}
 }
 
-// Of two set in one and the same millisecond both stay, if they are to.
+// Of two set in one and the same millisecond both stay, or wait, if they are to.
 func TestBothOfOneMoment(t *testing.T) {
 	of := func(c Conflict, more int64) string {
 		o := Options{Conflict: c, Form: new(Form)}
@@ -30,7 +30,7 @@ func TestBothOfOneMoment(t *testing.T) {
 		return o.copy(yggsync.Item{Key: "k", Modified: 5}, yggsync.Item{Key: "k", Modified: 5 + more})
 	}
 	for _, more := range []int64{0, 1} {
-		if of(KeepBoth, more) == "" || of(Newest, more) != "" || of(Ask, more) != "" { // Ask: two answers of Resolvers
+		if of(KeepBoth, more) == "" || of(Newest, more) != "" || of(Ask, more) == "" {
 			t.Error(more, of(KeepBoth, more), of(Newest, more), of(Ask, more))
 		}
 	}

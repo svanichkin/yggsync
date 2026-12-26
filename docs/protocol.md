@@ -1,6 +1,6 @@
 # How yggsync works
 
-Protocol version 2.
+Protocol version 3.
 
 ## Items and versions
 
@@ -16,6 +16,7 @@ a device keeps a record:
 | `modified` | Unix milliseconds |
 | `blocks` | the SHA-256 of each block, one after another, base64 |
 | `private` | a hint, not signed: closed to the other users of its computer |
+| `of` | of the answer to a conflict: the ids of the two contents it was made of, sorted |
 | `seq` | where it is in this device's index |
 | `by`, `signer`, `sig` | the address of the device that made it, its Ed25519 public key, the signature |
 
@@ -33,6 +34,9 @@ Two that each have something the other lacks were changed apart:
   of its own to the joined version: so one version never means two contents;
 - of two devices that meet, the one with the lower address settles the item and
   the other takes the result, giving its own record a new `seq` to be read again.
+
+An answer is in no conflict with either of its two contents, nor with another
+answer to the same two: it wins over the first, and of two answers one stays.
 
 A writer is a device with one index: `address/name`, the name made with the
 index. A device that lost its index is another writer, so old data put back is
@@ -111,7 +115,7 @@ bytes, all big endian.
 
 - A change: `yggsync change 1\n`, by, collection, key, the number of the
   version's writers (4 bytes), each writer (sorted) and number, the content's
-  id or `deleted`, modified.
+  id or `deleted`, modified, and the two ids of `of` if set.
 - A statement: `yggsync seen 2\n`, device, collection, at, the number of
   devices, each address (sorted), epoch and number, entry, hash, the number of
   keys in `without`, each key, and `more` if set.

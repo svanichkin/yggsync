@@ -78,14 +78,14 @@ func TestTrimAndClose(t *testing.T) {
 	c.unlock()
 	ok(t, <-trimmed, <-closed)
 	b := newDevice(t, "B", Options{})
-	b.trims.Add(1) // one that is at the files, with no lock held
+	b.inDir.Add(1) // one that is at the files, with no lock held
 	go func() { closed <- b.Close() }()
 	select {
 	case <-closed:
 		t.Error("Close did not wait")
 	case <-time.After(50 * time.Millisecond):
 	}
-	b.trims.Done()
+	b.inDir.Done()
 	ok(t, <-closed)
 	ok(t, os.WriteFile(part, nil, 0o600), os.Chtimes(part, long, long)) // another's by now
 	if err := n.Trim(); !errors.Is(err, ErrClosed) {

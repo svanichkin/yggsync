@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/svanichkin/yggsync"
+	"github.com/svanichkin/yggsync/internal/solve"
 	"github.com/svanichkin/yggsync/sourcetest"
 )
 
@@ -60,8 +61,8 @@ func eventually(t *testing.T, what string, ok func() bool) {
 // The store failed as the Resolver was to be asked: it is asked later, by itself, and
 // at the next Scan. For an error of its own it is not asked again.
 func TestResolverAskedLater(t *testing.T) {
-	first := againFirst
-	t.Cleanup(func() { againFirst = first }) // when none is open
+	first := solve.First
+	t.Cleanup(func() { solve.First = first }) // when none is open
 	for name, c := range map[string]struct {
 		wait time.Duration
 		scan bool
@@ -72,7 +73,7 @@ func TestResolverAskedLater(t *testing.T) {
 		"delete":          {10 * time.Millisecond, false, func(m *moody) *atomic.Bool { return &m.del }},
 	} {
 		t.Run(name, func(t *testing.T) {
-			againFirst = c.wait
+			solve.First = c.wait
 			a, b := two(t, Options{Conflict: Ask})
 			a.put(t, "k", "earlier")
 			time.Sleep(3 * time.Millisecond)
@@ -99,7 +100,7 @@ func TestResolverAskedLater(t *testing.T) {
 			})
 		})
 	}
-	againFirst = time.Millisecond
+	solve.First = time.Millisecond
 	a, b := two(t, Options{Conflict: Ask})
 	apart(t, a, b)
 	must(t, a.Close())

@@ -12,12 +12,12 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/svanichkin/yggsync"
 	"github.com/svanichkin/yggsync/internal/disk"
+	"github.com/svanichkin/yggsync/internal/solve"
 	"github.com/svanichkin/yggsync/sourcetest"
 )
 
@@ -36,9 +36,7 @@ type app struct {
 }
 
 func newSource(kv KV, lock sync.Locker) source {
-	s := source{kv: kv, lock: lock, times: &times{at: map[string]timeOf{}, awaited: map[string]bool{}}, unsolved: make(chan struct{}, 1), ready: new(atomic.Bool), unasked: new(atomic.Bool)}
-	s.ready.Store(true)
-	return s
+	return source{kv: guard(kv, nil), lock: lock, times: &times{at: map[string]timeOf{}, awaited: map[string]bool{}}, unsolved: solve.NewQueue()}
 }
 
 func newApp() *app { return &app{vals: map[string]string{}} }

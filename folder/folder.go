@@ -35,6 +35,7 @@ import (
 
 	"github.com/svanichkin/yggsync"
 	"github.com/svanichkin/yggsync/internal/disk"
+	"github.com/svanichkin/yggsync/internal/solve"
 )
 
 const (
@@ -113,8 +114,7 @@ type Folder struct {
 	stateLost  atomic.Bool  // it was not whole: the attributes are to be asked of the others first
 	attributes func() error // ends the sharing of the attributes; loadMu
 
-	unsolved chan struct{} // there may be something for the Resolver
-	unasked  atomic.Bool   // it could not be seen what waits
+	unsolved *solve.Queue // what waits for the Resolver
 
 	swapMu sync.Mutex      // after mu
 	whole  atomic.Bool     // no file is out of its place, put aside for another (finish)
@@ -135,10 +135,10 @@ type Folder struct {
 	disk      map[string]string // by key: where it is, when it is not at the key
 	exact     map[string]bool   // names seen on the disk to the letter (anyCase)
 	said      map[string]twin   // stamps our own changes made another
+	metas     map[string]twin   // the Meta files were put with, by their stamps (noExec)
 	fresh     map[string]string // stamps of files read just after a change (recent)
 	awaited   map[string]bool   // files whose conflict came before the later version
 	copies    map[string]bool   // the keys of copies to be made here of a version that lost
-	taken     map[string]int64  // for the Resolver: the times of what other devices put here
 	state     state
 	dirty     bool
 	touched   map[string]bool // folders whose names are to be on the disk
@@ -218,8 +218,8 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 		opts.Text = IsText
 	}
 	f := &Folder{
-		node: n, name: name, dir: dir, opts: opts, word: opts.CopyWord, unsolved: make(chan struct{}, 1),
-		disk: map[string]string{}, exact: map[string]bool{}, said: map[string]twin{}, fresh: map[string]string{}, awaited: map[string]bool{}, taken: map[string]int64{}, copies: map[string]bool{}, sure: map[string]bool{}, swaps: map[string]bool{},
+		node: n, name: name, dir: dir, opts: opts, word: opts.CopyWord, unsolved: solve.NewQueue(),
+		disk: map[string]string{}, exact: map[string]bool{}, said: map[string]twin{}, metas: map[string]twin{}, fresh: map[string]string{}, awaited: map[string]bool{}, copies: map[string]bool{}, sure: map[string]bool{}, swaps: map[string]bool{},
 		touched: map[string]bool{}, attrsAt: map[string]cachedAttrs{},
 	}
 	if f.word == "" {
@@ -323,7 +323,7 @@ func Share(n *yggsync.Node, name, dir string, opts Options) (shared *Folder, err
 	f.clean()
 	_ = f.Scan(ctx) // told to Config.OnError, or waited for; and looked at again
 	if opts.Resolver != nil {
-		f.ended.Go(func() { f.solve(ctx) })
+		f.ended.Go(func() { solve.Run(ctx, f.unsolved, f.Conflicts, f.answer) })
 	}
 	return f, nil
 }
@@ -459,7 +459,7 @@ func (f *Folder) change(ctx context.Context) (in context.Context, done func(), e
 		return nil, nil, err
 	}
 	if err = ctx.Err(); err == nil {
-		err = f.node.Changed(ctx, f.name) // the node was closed, not this
+		err = f.node.Shared(f.name) // the node was closed, not this
 	}
 	if err != nil {
 		end()
@@ -636,9 +636,7 @@ func (f *Folder) scan(ctx context.Context) error {
 	if due {
 		f.clean()
 	}
-	if f.unasked.Swap(false) {
-		f.ask()
-	}
+	f.unsolved.Back()
 	return errors.Join(append(problems, err)...)
 }
 

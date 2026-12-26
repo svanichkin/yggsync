@@ -229,6 +229,25 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error
 	defer c.lockKey(r.Key)()
 	n := s.node
 	var got Staged
+	// While the conflict is being settled the app is told of nothing: what it calls then
+	// may wait for the end of that (Settled).
+	var settled func()
+	unlock := func() {
+		if settled != nil {
+			c.mu.Unlock()
+		} else {
+			c.unlock()
+		}
+	}
+	end := func() {
+		if settled != nil {
+			settled()
+			settled = nil
+			c.mu.Lock()
+			c.unlock()
+		}
+	}
+	defer end()
 	var kept string // the side that lost, put beside already (aside.what)
 	defer func() {
 		switch {
@@ -239,7 +258,7 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error
 			got.Close()
 		}
 	}()
-	for range 7 {
+	for tries := 5; tries > 0; tries-- {
 		c.mu.Lock()
 		var ours uint64 // our last change of it that we know
 		l := c.idx.entries[r.Key]
@@ -255,7 +274,7 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error
 		l = c.idx.entries[r.Key]
 		if errors.Is(err, errWaits) {
 			if o := l.Version.compare(r.Version); o == newer || o == equal {
-				c.unlock()
+				unlock()
 				return nil // nothing new to settle it with
 			}
 			err = n.lookNowLocked(ctx, c, r.Key, nil)
@@ -265,12 +284,15 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error
 			err = nil // there is nothing here: that it is deleted is to be known
 		}
 		if err != nil {
-			c.unlock()
+			unlock()
 			return err
 		}
 		done, changed, lost, err := n.settleLocked(c, r, got, kept, s.peer)
 		l = c.idx.entries[r.Key]
-		c.unlock()
+		unlock()
+		if done || err != nil && !errors.Is(err, ErrChanged) {
+			end()
+		}
 		if changed && n.cfg.OnChange != nil {
 			n.cfg.OnChange(c.name, r.Key)
 		}
@@ -288,10 +310,16 @@ func (s *Session) take(ctx context.Context, c *collection, r *Record) (err error
 			return nil
 		}
 		if lost != nil { // with no lock: it may be long
+			if settled == nil {
+				settled = c.settles(r.Key)
+			}
 			if err := n.putAside(ctx, c, lost, got); errors.Is(err, ErrChanged) {
 				continue
 			} else if err != nil {
 				return err
+			}
+			if kept == "" { // else it has changed since
+				tries++
 			}
 			kept = lost.what()
 			continue
@@ -346,6 +374,9 @@ func (n *Node) settleLocked(c *collection, r *Record, got Staged, kept, peer str
 		// with this content.
 		e.Modified = max(l.Modified, r.Modified)
 		e.Private = l.Private || r.Private
+		if e.Of[0] == "" {
+			e.Of = l.Of
+		}
 		e.Stamp = l.Stamp
 		return true, false, nil, n.setLocked(c, e, nil)
 	}
@@ -365,8 +396,9 @@ func (n *Node) settleLocked(c *collection, r *Record, got Staged, kept, peer str
 	c.idx.goesOn(e.Version)
 	e.Version = e.Version.bump(c.idx.writer, n.now())
 	mine := rank(&l.Record, r) > 0
-	both := !l.Deleted && !r.Deleted
-	merge := c.merges(&l.Record, r)
+	open := !answered(&l.Record, r)
+	both := open && !l.Deleted && !r.Deleted
+	merge := open && c.merges(&l.Record, r)
 	copyTo := ""
 	if both {
 		copyTo = c.copyKey(&l.Record, r, mine)
@@ -393,7 +425,7 @@ func (n *Node) settleLocked(c *collection, r *Record, got Staged, kept, peer str
 	if mine {
 		e.Record = Record{
 			Key: l.Key, Version: e.Version, Deleted: l.Deleted, Size: l.Size,
-			Meta: l.Meta, Modified: l.Modified, Private: l.Private, Blocks: l.Blocks,
+			Meta: l.Meta, Modified: l.Modified, Private: l.Private, Blocks: l.Blocks, Of: l.Of,
 		}
 		e.Stamp = l.Stamp
 		return true, false, nil, n.setLocked(c, e, nil)
@@ -462,6 +494,7 @@ func (n *Node) mergeLocked(c *collection, l *entry, r *Record, e entry, got Stag
 		}
 		return false, false, nil
 	}
+	e.Of = [2]string{}
 	e.Meta, e.Modified, e.Size, e.Private = win.Meta, win.Modified, int64(len(out)), l.Private || r.Private
 	if e.Blocks, err = hashBlocks(bytes.NewReader(out), e.Size); err != nil {
 		return false, false, err
@@ -501,7 +534,7 @@ type aside struct {
 func (a *aside) what() string { return a.key + "\x00" + a.lost.id() }
 
 // putAside puts it there, if it is not. ErrChanged: it is another one by now. No lock
-// is held.
+// is held. What is to be told of (notes) waits for take's end.
 func (n *Node) putAside(ctx context.Context, c *collection, a *aside, got Staged) error {
 	it, stamp := a.lost.item(), ""
 	for i, k := range []string{a.key, beside(a.key, "-"+a.lost.id()[:8])} {
@@ -511,7 +544,7 @@ func (n *Node) putAside(ctx context.Context, c *collection, a *aside, got Staged
 		c.mu.Lock()
 		err := n.lookNowLocked(ctx, c, k, nil)
 		e := c.idx.entries[k]
-		c.unlock()
+		c.mu.Unlock()
 		if err != nil {
 			return err
 		}
@@ -548,7 +581,7 @@ func (n *Node) putAside(ctx context.Context, c *collection, a *aside, got Staged
 		known = &hashed{stamp: put.Stamp, blocks: a.lost.Blocks}
 	}
 	c.mu.Lock()
-	defer c.unlock()
+	defer c.mu.Unlock()
 	return n.lookNowLocked(ctx, c, it.Key, known)
 }
 

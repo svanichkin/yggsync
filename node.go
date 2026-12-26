@@ -132,7 +132,7 @@ type Node struct {
 	self     self
 	unsaved  bool // self is not on the disk as it is here
 	closed   bool
-	trims    sync.WaitGroup // what goes on with the folder, begun before closed
+	inDir    sync.WaitGroup // what goes on with the files of cfg.Dir, begun before closed
 	closing  sync.Once
 	closeErr error           // what Close gives, each time
 	ctx      context.Context // ends with Close
@@ -151,6 +151,7 @@ type collection struct {
 	idx   *index
 	keys  map[string]*keyLock
 	keyMu sync.Mutex
+	apart map[string]chan struct{} // items whose conflict is being settled, one side put beside; keyMu
 	turns map[string]*turns
 	uses  *uses
 	// finish ends the sharing, once; whoever calls it, it returns when the
@@ -197,7 +198,11 @@ func (c *collection) merges(rs ...*Record) bool {
 }
 
 func (r *Record) item() Item {
-	return Item{Key: r.Key, Size: r.Size, Meta: r.Meta, Modified: r.Modified, Private: r.Private}
+	it := Item{Key: r.Key, Size: r.Size, Meta: r.Meta, Modified: r.Modified, Private: r.Private, Of: r.Of}
+	if !r.Deleted {
+		it.ID = r.id()
+	}
+	return it
 }
 
 type keyLock struct {
@@ -224,6 +229,43 @@ func (c *collection) lockKey(key string) (unlock func()) {
 			delete(c.keys, key)
 		}
 		c.keyMu.Unlock()
+	}
+}
+
+// settles is held from before the side that lost is put beside until the conflict is
+// settled. The caller has lockKey.
+func (c *collection) settles(key string) (done func()) {
+	end := make(chan struct{})
+	c.keyMu.Lock()
+	c.apart[key] = end
+	c.keyMu.Unlock()
+	return func() {
+		c.keyMu.Lock()
+		delete(c.apart, key)
+		c.keyMu.Unlock()
+		close(end)
+	}
+}
+
+// Settled waits for the end of a conflict of the item that is being settled just now. What
+// Options.Copy names is there a little before that: an answer to the conflict given then
+// would be one more side of it.
+func (n *Node) Settled(ctx context.Context, name, key string) error {
+	c := n.collection(name)
+	if c == nil {
+		return n.notShared(name)
+	}
+	c.keyMu.Lock()
+	end := c.apart[key]
+	c.keyMu.Unlock()
+	if end == nil {
+		return nil
+	}
+	select {
+	case <-end:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -397,7 +439,7 @@ func (n *Node) close() error {
 	n.closed = true
 	n.mu.Unlock()
 	n.end()
-	n.trims.Wait()
+	n.inDir.Wait()
 	for _, c := range cols {
 		c.uses.stop()
 	}
@@ -427,9 +469,9 @@ func (n *Node) Within(f func() error) error {
 		n.mu.Unlock()
 		return ErrClosed
 	}
-	n.trims.Add(1)
+	n.inDir.Add(1)
 	n.mu.Unlock()
-	defer n.trims.Done()
+	defer n.inDir.Done()
 	return f()
 }
 
@@ -484,7 +526,7 @@ func (n *Node) share(name string, src Source, opts Options) (c *collection, wron
 			return nil, nil, err
 		}
 	}
-	c = &collection{name: name, dir: dir, src: src, opts: opts, idx: idx, keys: map[string]*keyLock{}, turns: map[string]*turns{}, uses: newUses()}
+	c = &collection{name: name, dir: dir, src: src, opts: opts, idx: idx, keys: map[string]*keyLock{}, apart: map[string]chan struct{}{}, turns: map[string]*turns{}, uses: newUses()}
 	c.tell = func(key string, err error) { n.failed(c, key, err) }
 	c.finish = sync.OnceValue(func() error {
 		c.uses.stop()
@@ -569,6 +611,14 @@ func (n *Node) collection(name string) *collection {
 	return c
 }
 
+// Shared is nil while a collection of that name is shared, and ErrClosed after Close.
+func (n *Node) Shared(name string) error {
+	if n.collection(name) == nil {
+		return n.notShared(name)
+	}
+	return nil
+}
+
 func (n *Node) notShared(name string) error {
 	if n.ctx.Err() != nil {
 		return ErrClosed
@@ -613,7 +663,7 @@ func (n *Node) Scan(ctx context.Context, name string) (err error) {
 	}
 	defer done()
 	defer func() { err = c.uses.orClosed(err) }()
-	items, err := c.src.List(ctx)
+	items, err := n.list(ctx, c)
 	if errors.Is(err, ErrAway) {
 		c.away.Store(true)
 		return err
@@ -675,6 +725,35 @@ func (n *Node) Scan(ctx context.Context, name string) (err error) {
 	return err
 }
 
+// list is the source's List. If it has lost what was known here, that is forgotten first,
+// and the collection is as one that was away.
+func (n *Node) list(ctx context.Context, c *collection) ([]Item, error) {
+	c.mu.Lock()
+	epoch := c.idx.epoch
+	c.unlock()
+	items, err := c.src.List(ctx)
+	if !errors.Is(err, ErrLost) {
+		return items, err
+	}
+	c.away.Store(true)
+	c.mu.Lock()
+	err = nil
+	if c.closed {
+		err = errClosed
+	} else if c.idx.epoch == epoch { // else another Scan did it, and some of it may be back
+		c.idx.lose()
+		if err := n.clear("base", c.name); err != nil { // files nobody needs
+			c.failedLocked("", err)
+		}
+		err = c.idx.flush()
+	}
+	c.unlock()
+	if err != nil {
+		return nil, err
+	}
+	return c.src.List(ctx)
+}
+
 // wanted looks whether the items ignored until now still are; if not, the
 // others' indexes are to be read again for them.
 func (n *Node) wanted(c *collection, lacks []string) bool {
@@ -713,6 +792,46 @@ func (n *Node) Changed(ctx context.Context, name string, keys ...string) error {
 	defer done()
 	return c.uses.orClosed(n.look(ctx, c, keys, true))
 }
+
+// Answered is Changed of an item put in place as the answer to a conflict: it is the item as
+// it was put (Key, Stamp), of are the two contents it was made of (Item.ID). With one
+// of these, or with another answer to the same two, it is in no conflict on any device. One
+// changed since is a change as any.
+func (n *Node) Answered(ctx context.Context, name string, it Item, of [2]string) error {
+	c := n.collection(name)
+	if c == nil {
+		return n.notShared(name)
+	}
+	ctx, done, err := c.uses.enter(ctx)
+	if err != nil {
+		return err
+	}
+	defer done()
+	slices.Sort(of[:]) // the same on every device
+	c.mu.Lock()
+	before := c.idx.seq
+	err = n.lookNowLocked(ctx, c, it.Key, nil)
+	if e := c.idx.entries[it.Key]; err == nil && !c.closed && e != nil && !e.Deleted && e.Of != of &&
+		strings.TrimSuffix(e.Stamp, Unsettled) == strings.TrimSuffix(it.Stamp, Unsettled) {
+		c.idx.goesOn(e.Version)
+		r := Record{Key: e.Key, Size: e.Size, Meta: e.Meta, Modified: e.Modified, Private: e.Private, Blocks: e.Blocks, Of: of}
+		r.Version = e.Version.bump(c.idx.writer, n.now())
+		err = n.setLocked(c, entry{Record: r, Stamp: e.Stamp, Own: true}, nil)
+	}
+	if !c.closed {
+		err = errors.Join(err, n.journal.flush(), c.idx.flush())
+	}
+	news := c.idx.seq != before
+	c.unlock()
+	if news {
+		n.tell(c)
+	}
+	return c.uses.orClosed(err)
+}
+
+// Flush puts what is known of a collection on the disk. An error: it is not there, or the
+// collection is not shared (ErrClosed: nor is any other).
+func (n *Node) Flush(name string) error { return n.Changed(context.Background(), name) }
 
 // look looks at these; told: something said that they were changed.
 func (n *Node) look(ctx context.Context, c *collection, keys []string, told bool) error {
@@ -768,7 +887,7 @@ func (n *Node) lookWithLocked(ctx context.Context, c *collection, key string, to
 		if reads == 3 { // another one each time
 			return nil
 		}
-		c.unlock()
+		c.mu.Unlock() // what is to be told of (notes) waits for the caller's unlock
 		was = c.hash(ctx, key)
 		c.mu.Lock()
 	}

@@ -2,6 +2,7 @@ package kv
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/svanichkin/yggsync"
+	"github.com/svanichkin/yggsync/internal/solve"
 )
 
 // Conflict is what becomes of the earlier of two values of a key changed on
@@ -47,14 +49,6 @@ func besideNth(key string, at int64, n int) string {
 	return key + " (conflict " + time.UnixMilli(at).UTC().Format("2006-01-02 15-04-05") + nth + ")"
 }
 
-// answers reports whether they are of Resolvers. Of one and the same time are
-// two answers to one conflict; a millisecond after the version in place is the
-// answer given to it, when it came here before that version was settled.
-func answers(earlier, later yggsync.Item) bool {
-	d := later.Modified - earlier.Modified
-	return d == 0 || d == 1
-}
-
 // copy is yggsync.Options.Copy.
 func (o Options) copy(earlier, later yggsync.Item) string {
 	if IsConflict(earlier.Key) {
@@ -74,10 +68,7 @@ func (o Options) copy(earlier, later yggsync.Item) string {
 			return n
 		} // no key for it: it waits
 	}
-	if answers(earlier, later) {
-		return ""
-	}
-	return fmt.Sprint(Prefix, earlier.Modified, "-", later.Modified, "/", earlier.Key)
+	return fmt.Sprintf("%s%d-%d-%.8s/%s", Prefix, earlier.Modified, later.Modified, earlier.ID, earlier.Key)
 }
 
 // Unresolved is a value that waits.
@@ -86,9 +77,11 @@ type Unresolved struct {
 	Earlier []byte    // the value that waits; the later one is at Key
 	At      time.Time // when it was changed
 
-	at   string // where it is kept, a name (Form)
-	name string // of Key
-	both int64  // the time of an answer
+	at    string // where it is kept, a name (Form)
+	name  string // of Key
+	when  int64  // At
+	later int64  // when the later one was changed
+	now   string // the stamp of the value at Key, "" for none
 }
 
 // Conflicts are the values that wait, the oldest first; the same ones on
@@ -113,9 +106,10 @@ func (s *Store) conflicts() ([]Unresolved, error) {
 	for _, k := range keys {
 		times, name, ok := strings.Cut(strings.TrimPrefix(k, Prefix), "/")
 		a, b, ok2 := strings.Cut(times, "-")
+		b, _, ok3 := strings.Cut(b, "-") // then what it is
 		earlier, err1 := strconv.ParseInt(a, 10, 64)
 		later, err2 := strconv.ParseInt(b, 10, 64)
-		if !IsConflict(k) || !ok || !ok2 || err1 != nil || err2 != nil {
+		if !IsConflict(k) || !ok || !ok2 || !ok3 || err1 != nil || err2 != nil {
 			continue
 		}
 		v, ok, err := s.src.kv.Get(k)
@@ -133,9 +127,15 @@ func (s *Store) conflicts() ([]Unresolved, error) {
 			errs = append(errs, fmt.Errorf("%q: %w", k, err))
 			continue
 		}
-		out = append(out, Unresolved{key, v, time.UnixMilli(earlier), k, name, later + 1})
+		now := ""
+		if b, ok, err := s.src.kv.Get(name); err == nil && ok { // else Resolve is told why
+			now = stampOf(b)
+		}
+		out = append(out, Unresolved{key, v, time.UnixMilli(earlier), k, name, earlier, later, now})
 	}
-	slices.SortFunc(out, func(a, b Unresolved) int { return strings.Compare(a.at, b.at) })
+	slices.SortFunc(out, func(a, b Unresolved) int {
+		return cmp.Or(cmp.Compare(a.when, b.when), strings.Compare(a.at, b.at))
+	})
 	return out, errors.Join(errs...)
 }
 
@@ -155,20 +155,28 @@ var (
 func Value(v []byte) Answer { return Answer{3, v} }
 
 // Resolve ends a conflict on every device. Of one resolved already, here or on
-// another device, it is fs.ErrNotExist.
+// another device, it is fs.ErrNotExist. Earlier and Value are yggsync.ErrChanged if the
+// value at Key is not what it was when Conflicts was called: call that again.
 func (s *Store) Resolve(c Unresolved, a Answer) error {
 	done, err := s.enter()
 	if err != nil {
 		return err
 	}
 	defer done()
-	if err := s.node.Changed(context.Background(), s.name); err != nil { // closed: the store is not used any more
+	if err := s.node.Settled(context.Background(), s.name, c.name); err != nil {
 		return err
 	}
 	return s.resolve(c, a, nil)
 }
 
-func (s *Store) resolve(c Unresolved, a Answer, as func() error) error {
+// answered is what a Resolver's answer was made of: the value in place, by its stamp,
+// and the contents of the two.
+type answered struct {
+	stamp string
+	of    [2]string
+}
+
+func (s *Store) resolve(c Unresolved, a Answer, as *answered) error {
 	key, name, value := c.Key, c.name, a.value
 	switch a.kind {
 	case 1:
@@ -202,15 +210,24 @@ func (s *Store) resolve(c Unresolved, a Answer, as func() error) error {
 		if _, ok, err := s.src.kv.Get(c.at); err != nil || !ok {
 			return errors.Join(err, map[bool]error{true: fs.ErrNotExist}[err == nil])
 		}
-		if as != nil {
-			if err := as(); err != nil {
+		switch {
+		case as != nil:
+			if err := s.src.asWas(c.name, as.stamp); err != nil {
+				return err
+			}
+		case a.kind == Earlier.kind || a.kind == Value(nil).kind:
+			err := s.src.asWas(c.name, c.now)
+			if errors.Is(err, yggsync.ErrChanged) { // or it was put there by a try before
+				err = s.src.asWas(c.name, stampOf(data))
+			}
+			if err != nil {
 				return err
 			}
 		}
 		if a.kind != 0 {
 			at := time.Now().UnixMilli()
 			if as != nil {
-				at = c.both
+				at = c.later + 1 // over the two, by the clocks they were changed by
 			}
 			for nth := 2; a.kind == 2; nth++ {
 				was, ok, err := s.src.kv.Get(name)
@@ -237,86 +254,60 @@ func (s *Store) resolve(c Unresolved, a Answer, as func() error) error {
 	if err != nil && !set {
 		return err
 	}
-	if err2 := s.node.Changed(context.Background(), s.name, name, c.at); err2 != nil {
+	var err2 error
+	if as != nil && set {
+		it, no := item(name, data)
+		err2 = errors.Join(no, s.node.Answered(context.Background(), s.name, it, as.of))
+	}
+	if err2 = errors.Join(err2, s.node.Changed(context.Background(), s.name, name, c.at)); err2 != nil {
 		s.again(map[string]bool{name: false, c.at: err == nil})
 		err = errors.Join(err, err2)
 	}
 	return err
 }
 
-// noAnswer is an error of the Resolver's: it is not asked again for it.
-type noAnswer struct{ error }
-
-func (e noAnswer) Unwrap() error { return e.error }
-
-// solve has the Resolver answer what waits. What the store did not let be done is tried
-// again.
-func (s *Store) solve(ctx context.Context) {
-	defer close(s.solving)
-	if s.opts.Resolver == nil {
-		return
-	}
-	wait := againFirst
-	for {
-		all, err := s.conflicts()
-		if err != nil {
-			s.src.unasked.Store(true) // a Scan that sees it all tells
-		}
-		again := err != nil
-		for _, c := range all {
-			for range 10 { // a key changed all the time is left for later
-				if err = s.answer(ctx, c); ctx.Err() != nil || !errors.Is(err, yggsync.ErrChanged) {
-					break
-				}
-			}
-			_, no := errors.AsType[noAnswer](err)
-			again = again || err != nil && !no && !errors.Is(err, fs.ErrNotExist) // deleted since: the user is to say
-		}
-		var due <-chan time.Time
-		if !again {
-			wait = againFirst
-		} else {
-			due = time.After(wait)
-			wait = min(2*wait, againLast)
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-s.unsolved:
-		case <-due:
-		}
-	}
-}
-
 func (s *Store) answer(ctx context.Context, c Unresolved) error {
+	if err := s.node.Settled(ctx, s.name, c.name); err != nil {
+		return err
+	}
 	it, data, err := s.src.get(c.name)
 	if err != nil {
 		return err
 	}
 	s.src.times.await(c.name, true)
-	if known, ok := s.node.Item(s.name, c.name); !ok || known.Modified < c.both-1 {
-		return nil // the later value is on its way: Put tells
-	} else if known.Modified == c.both && s.src.times.of(c.name, known.Stamp) == c.both { // another device's Resolver has answered
+	known, ok := s.node.Item(s.name, c.name)
+	waits, there := s.node.Item(s.name, c.at)
+	if ok && there && slices.Contains(known.Of[:], waits.ID) { // it has an answer: another device's, may be
 		s.src.times.await(c.name, false)
 		return s.resolve(c, Later, nil)
-	} else if known.Stamp != it.Stamp { // the app has changed it, and not told
+	}
+	if !ok || known.Modified < c.later {
+		return nil // the later value is on its way: Put tells
+	}
+	s.src.times.await(c.name, false)
+	if known.Stamp != it.Stamp { // the app has changed it, and not told
 		_ = s.node.Changed(ctx, s.name, c.name)
 		return yggsync.ErrChanged
 	}
-	s.src.times.await(c.name, false)
-	now, err := s.opts.Form.decode(c.Key, data)
-	if err != nil {
+	if !there {
+		return yggsync.ErrChanged // the core is to look at it yet
+	}
+	of := [2]string{known.ID, waits.ID}
+	return s.src.unsolved.Once(c.at, of, func() error {
+		now, err := s.opts.Form.decode(c.Key, data)
+		if err != nil {
+			return err
+		}
+		v, err := s.opts.Resolver(ctx, c.Key, now, c.Earlier)
+		if err != nil {
+			return solve.NoAnswer{Err: err}
+		}
+		err = s.resolve(c, Value(v), &answered{it.Stamp, of})
+		if errors.Is(err, yggsync.ErrRefused) { // no value for this key
+			err = solve.NoAnswer{Err: err}
+		}
 		return err
-	}
-	v, err := s.opts.Resolver(ctx, c.Key, now, c.Earlier)
-	if err != nil {
-		return noAnswer{err}
-	}
-	err = s.resolve(c, Value(v), func() error { return s.src.asWas(c.name, it.Stamp) })
-	if errors.Is(err, yggsync.ErrRefused) { // no value for this key
-		err = noAnswer{err}
-	}
-	return err
+	})
 }
 
 // times are of values set by this package, not the app: a store may keep none.
@@ -361,8 +352,5 @@ func (s source) setAt(key string, value []byte, at int64) error {
 	s.times.mu.Lock()
 	s.times.at[key] = timeOf{it.Stamp, at}
 	s.times.mu.Unlock()
-	if t, ok := s.kv.(Timed); ok {
-		return t.SetAt(key, value, time.UnixMilli(at))
-	}
-	return s.kv.Set(key, value)
+	return s.kv.setAt(key, value, time.UnixMilli(at))
 }

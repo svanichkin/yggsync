@@ -209,6 +209,24 @@ func (x *index) begin() {
 	x.begun = true
 }
 
+// lose forgets the entries, and what this device said it has: it has lost them. All is
+// to be read from the others again.
+func (x *index) lose() {
+	x.said = max(x.said, x.seen[x.self].At)
+	clear(x.entries)
+	clear(x.first)
+	clear(x.cursors)
+	clear(x.seen)
+	clear(x.lacks)
+	clear(x.unread) // the first look is to come
+	x.order = nil
+	x.anew++
+	x.begin()
+	x.failed = cmp.Or(x.failed, errLose) // written anew by the flush
+}
+
+var errLose = errors.New("yggsync: the entries are lost")
+
 // goesOn has this device be another writer, in the same index, if there is no
 // number left after the one it has in v: a change of its own would be of a
 // version nobody takes.
@@ -481,7 +499,7 @@ func (x *index) since(after uint64, size int) (out []Record, last uint64, more b
 		if e.Ignored {
 			continue
 		}
-		size -= 300 + len(e.Key)*6 + len(e.Meta)*6 + len(e.Blocks)*4/3 + 250 + 25*len(e.Version)
+		size -= 300 + len(e.Key)*6 + len(e.Meta)*6 + len(e.Blocks)*4/3 + 250 + 25*len(e.Version) + 2*len(e.Of[0])
 		for w := range e.Version {
 			size -= len(w)
 		}

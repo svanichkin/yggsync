@@ -26,6 +26,11 @@ type Item struct {
 	// others are told, so that it is so from the start where it is put. It is no
 	// change of the item.
 	Private bool
+	// ID names the content, Meta too: the same on every device. Of, if set, are the IDs of
+	// the two this one is the answer to (Node.Answered). The core sets them; what a source
+	// gives in them is not looked at.
+	ID string
+	Of [2]string
 	// Stamp is another one whenever the item may have changed (for a file:
 	// its time, size and inode). It stays on this device, is UTF-8 and never "".
 	Stamp string
@@ -56,7 +61,8 @@ type Content interface {
 type Source interface {
 	// List is all there is. When it cannot be told, it must be an error: an
 	// item not listed is one deleted. ErrAway when the whole of it is not
-	// there now (its disk is not connected).
+	// there now (its disk is not connected). ErrLost when it is there, and has lost
+	// what it had: List is called once more then, for what there is.
 	List(ctx context.Context) ([]Item, error)
 	// Stat is one item; fs.ErrNotExist when there is none, ErrIgnored or
 	// ErrRefused when it is not to be, or cannot be, synced here.
@@ -131,4 +137,7 @@ var (
 	// ErrAway: the source is not there now, its disk is not connected. The
 	// collection waits (Node.Waiting) until a Scan finds it again.
 	ErrAway = errors.New("yggsync: the source is not there now")
+	// ErrLost, of List: what the source had was lost, not deleted. What was known of
+	// it here is forgotten, as by Options.Anew, and it comes back from the others.
+	ErrLost = errors.New("yggsync: the source has lost what it had")
 )
